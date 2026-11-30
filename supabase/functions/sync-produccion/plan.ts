@@ -139,10 +139,14 @@ export async function modoControl() {
   const pendHoy: Row[] = [];
   // 1) Hoy: solo se informa lo que falta pasar (lo van pasando durante el día)
   const pasados: string[] = [];
+  // Odoo de HOY que sobra respecto de la Hoja de hoy: puede ser lo de un día anterior cargado hoy
+  // (caso Descontracturante AR: Hoja 27/11, WH/MO/02798 30/11). Solo sirve para emparejar, no genera aviso.
+  const odooHoy: { k: string; fecha: string; c: string; nombre: string; dq: number; o: Lado & { abiertas: Row[] }; hoy: true }[] = [];
   for (const k of new Set([...Object.keys(H), ...Object.keys(OD)])) {
     const h = H[k], o = OD[k];
     const fecha = (h || o).fecha;
     if (fecha >= hoyAR) {
+      if (o && o.q > 0 && (!h || h.u === o.u)) { const sobra = o.q - (h ? h.q : 0); if (sobra > Math.max(0.005, 0.01 * o.q)) odooHoy.push({ k, fecha, c: o.c, nombre: o.nombre, dq: -sobra, o, hoy: true }); }
       // lo de hoy que falta pasar, también si se pasó solo una parte (hoja 100 kg, Odoo 1 kg → faltan 99)
       if (h) {
         const enOdoo = o && o.u === h.u ? o.q + o.abiertas.reduce((a, x) => a + Number(x.base || 0), 0) : 0;
@@ -160,8 +164,8 @@ export async function modoControl() {
     }
   }
   // 2) Días anteriores: diferencia hoja − Odoo por producto y día
-  type Dif = { k: string; fecha: string; c: string; nombre: string; dq: number; h?: Lado; o?: Lado & { abiertas: Row[] }; usado?: boolean };
-  const difs: Dif[] = [];
+  type Dif = { k: string; fecha: string; c: string; nombre: string; dq: number; h?: Lado; o?: Lado & { abiertas: Row[] }; usado?: boolean; hoy?: boolean };
+  const difs: Dif[] = [...odooHoy];
   for (const k of pasados) {
     const h = H[k], o = OD[k];
     if (o && o.abiertas.length && !(o.q > 0) && !h) continue;          // solo orden abierta: ya avisado
@@ -179,13 +183,15 @@ export async function modoControl() {
       && Math.abs(habiles(a.fecha < x.fecha ? a.fecha : x.fecha, a.fecha < x.fecha ? x.fecha : a.fecha)) <= 3);
     if (!b) continue;
     a.usado = b.usado = true;
+    // cargado en Odoo DESPUÉS del día de la Hoja (Lu carga en diferido): es lo normal, no se avisa
+    if (b.fecha > a.fecha) continue;
     alertas.push({ fecha_ref: a.fecha, codigo: a.c, datos: { hoja: a.h || null, odoo: b.o || null }, clave: `fecha_distinta|${a.fecha}|${b.fecha}|${a.c}`, tipo: "fecha_distinta", severidad: "info",
       titulo: `Fecha distinta: ${a.nombre} ${n2(a.dq)} ${a.h?.u || ""} — en la Hoja el ${fc(a.fecha)}, en Odoo el ${fc(b.fecha)}`,
       detalle: `Es la misma cantidad cargada en días distintos. Conviene corregir la fecha de la orden en Odoo (${(b.o?.det || []).map((d) => d.mo).join(", ")}) para que el día coincida con lo que se hizo.` });
   }
   // 4) Lo que queda: pendiente de cargar / solo en Odoo / cantidad distinta
   for (const d of difs) {
-    if (d.usado || d.fecha < desde) continue;                           // margen: solo para emparejar
+    if (d.usado || d.hoy || d.fecha < desde) continue;                  // margen / Odoo de hoy: solo para emparejar
     const h = d.h, o = d.o, fecha = d.fecha, c = d.c, nombre = d.nombre;
     const base = { fecha_ref: fecha, codigo: c, datos: { hoja: h || null, odoo: o || null } };
     const atraso = habiles(fecha, hoyAR);

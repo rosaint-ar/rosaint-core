@@ -107,6 +107,23 @@ Deno.serve(async (req: Request) => {
         consume_mo: m.raw_material_production_id ? m2oName(m.raw_material_production_id) : null, produce_mo: m.production_id ? m2oName(m.production_id) : null, de: m2oName(m.location_id), a: m2oName(m.location_dest_id) })) }), { headers: cors });
     }
 
+    if (accion === "mo_fecha") {
+      // mo_fecha {codigo, mo, fecha:"YYYY-MM-DD HH:MM:SS" (UTC)} → cambia la fecha de la orden y de sus movimientos de stock
+      const nombre = String(body.mo || "").trim(); const f = String(body.fecha || "").trim();
+      if (!nombre || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(f)) throw new Error("Falta mo o fecha (YYYY-MM-DD HH:MM:SS, UTC)");
+      const mos = await call("mrp.production", "search_read", [[["name", "=", nombre], ["company_id", "=", COMPANY_ID]]], { fields: ["id", "product_id", "date_start", "date_finished", "move_raw_ids", "move_finished_ids", "state"] }) as Row[];
+      if (mos.length !== 1) throw new Error("No encuentro la orden " + nombre);
+      const mo = mos[0];
+      if (m2oName(mo.product_id).indexOf(`[${cod}]`) < 0) throw new Error(`La orden ${nombre} no es de ${cod}`);
+      const movs = [...(mo.move_raw_ids as number[]), ...(mo.move_finished_ids as number[])];
+      const lineas = await call("stock.move.line", "search", [[["move_id", "in", movs]]]) as number[];
+      await call("mrp.production", "write", [[mo.id], { date_start: f, date_finished: f }]);
+      if (movs.length) await call("stock.move", "write", [movs, { date: f }]);
+      if (lineas.length) await call("stock.move.line", "write", [lineas, { date: f }]);
+      const r = await call("mrp.production", "read", [[mo.id]], { fields: ["date_start", "date_finished"] }) as Row[];
+      return new Response(JSON.stringify({ ok: true, accion, mo: nombre, por: quien, antes: { inicio: mo.date_start, fin: mo.date_finished }, ahora: r[0], movimientos: movs.length, lineas: lineas.length }), { headers: cors });
+    }
+
     if (accion === "mo_ver" || accion === "mo_confirmar") {
       // mo_ver {codigo, mo} → estado y componentes; mo_confirmar {codigo, mo, consumos:{codigoComp: qty}} → fija consumos y la marca hecha
       const nombre = String(body.mo || "").trim(); if (!nombre) throw new Error("Falta mo");
