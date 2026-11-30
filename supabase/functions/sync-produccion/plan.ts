@@ -195,6 +195,10 @@ export async function modoControl() {
     const h = d.h, o = d.o, fecha = d.fecha, c = d.c, nombre = d.nombre;
     const base = { fecha_ref: fecha, codigo: c, datos: { hoja: h || null, odoo: o || null } };
     const atraso = habiles(fecha, hoyAR);
+    // cargado tarde pero todavía ABIERTO (p. ej. Carbomer esperando glicerina): orden de los días siguientes
+    // con la misma cantidad → no es "pendiente de cargar" (si queda abierta, la avisa "sin validar")
+    if (h && !(o && o.q > 0) && Object.values(OD).some((x) => x.c === c && x.fecha > fecha && habiles(fecha, x.fecha) <= 3
+      && Math.abs(x.abiertas.reduce((s, a) => s + Number(a.base || 0), 0) - h.q) <= Math.max(0.005, 0.01 * h.q))) continue;
     if (h && !(o && o.q > 0)) alertas.push({ ...base, clave: `pendiente_odoo|${fecha}|${c}`, tipo: "pendiente_odoo", severidad: atraso >= 2 ? "critico" : "warn",
       titulo: `Pendiente de cargar en Odoo: ${nombre} ${n2(h.q)} ${h.u} (${fc(fecha)})`, detalle: `Está en la Hoja de Producción y no hay orden de fabricación en Odoo. Cargado: ${h.det.map((x) => `${x.hora} ${x.cantidad} ${x.unidad} ${x.quien}`).join(" · ")}` });
     else if (!h && o) alertas.push({ ...base, clave: `solo_odoo|${fecha}|${c}`, tipo: "solo_odoo", severidad: "warn",
