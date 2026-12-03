@@ -124,6 +124,17 @@ Deno.serve(async (req: Request) => {
       return new Response(JSON.stringify({ ok: true, accion, mo: nombre, por: quien, antes: { inicio: mo.date_start, fin: mo.date_finished }, ahora: r[0], movimientos: movs.length, lineas: lineas.length }), { headers: cors });
     }
 
+    if (accion === "mo_origen") {
+      // mo_origen {codigo, mo, origen} → corrige el texto "Origen" de una orden del producto
+      const nombre = String(body.mo || "").trim(); const origen = String(body.origen || "").trim();
+      if (!nombre || !origen) throw new Error("Faltan mo u origen");
+      const ids = await call("mrp.production", "search", [[["name", "=", nombre], ["company_id", "=", COMPANY_ID], ["product_id", "=", pid]]]) as number[];
+      if (ids.length !== 1) throw new Error("No encuentro la orden " + nombre + " de " + cod);
+      await call("mrp.production", "write", [ids, { origin: origen }]);
+      const r = await call("mrp.production", "read", [ids], { fields: ["name", "origin"] }) as Row[];
+      return new Response(JSON.stringify({ ok: true, accion, mo: r[0] }), { headers: cors });
+    }
+
     if (accion === "mo_crear") {
       // mo_crear {codigo, qty, inicio (UTC "YYYY-MM-DD HH:MM:SS"), origen?} → crea y confirma una orden con la receta vigente
       const qty = Number(body.qty); if (!Number.isFinite(qty) || qty <= 0) throw new Error("Falta qty");
