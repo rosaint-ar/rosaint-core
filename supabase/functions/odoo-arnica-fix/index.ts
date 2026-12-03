@@ -124,6 +124,19 @@ Deno.serve(async (req: Request) => {
       return new Response(JSON.stringify({ ok: true, accion, mo: nombre, por: quien, antes: { inicio: mo.date_start, fin: mo.date_finished }, ahora: r[0], movimientos: movs.length, lineas: lineas.length }), { headers: cors });
     }
 
+    if (accion === "mo_crear") {
+      // mo_crear {codigo, qty, inicio (UTC "YYYY-MM-DD HH:MM:SS"), origen?} → crea y confirma una orden con la receta vigente
+      const qty = Number(body.qty); if (!Number.isFinite(qty) || qty <= 0) throw new Error("Falta qty");
+      const inicio = String(body.inicio || "").trim(); if (!/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(inicio)) throw new Error("inicio inválido");
+      const boms = await call("mrp.bom", "search", [[["product_tmpl_id.product_variant_ids", "in", [pid]], ["company_id", "in", [COMPANY_ID, false]], ["active", "=", true], ["type", "=", "normal"]]]) as number[];
+      if (boms.length !== 1) throw new Error(`Se esperaba 1 receta y hay ${boms.length}`);
+      const id = await call("mrp.production", "create", [{ product_id: pid, product_qty: qty, product_uom_id: (p.uom_id as unknown[])[0], bom_id: boms[0], company_id: COMPANY_ID, date_start: inicio, origin: String(body.origen || "") || false }]) as number;
+      await call("mrp.production", "action_confirm", [[id]]);
+      await call("mrp.production", "write", [[id], { date_start: inicio }]);
+      const r = await call("mrp.production", "read", [[id]], { fields: ["name", "state", "date_start"] }) as Row[];
+      return new Response(JSON.stringify({ ok: true, accion, por: quien, mo: r[0] }), { headers: cors });
+    }
+
     if (accion === "mo_ver" || accion === "mo_confirmar") {
       // mo_ver {codigo, mo} → estado y componentes; mo_confirmar {codigo, mo, consumos:{codigoComp: qty}} → fija consumos y la marca hecha
       const nombre = String(body.mo || "").trim(); if (!nombre) throw new Error("Falta mo");
@@ -135,7 +148,19 @@ Deno.serve(async (req: Request) => {
       const leerRaw = async () => await call("stock.move", "read", [mo.move_raw_ids as number[]], { fields: ["id", "product_id", "product_uom_qty", "quantity", "picked", "state"] }) as Row[];
       const raw = await leerRaw();
       const verRaw = (rs: Row[]) => rs.map((m) => ({ id: m.id, componente: m2oName(m.product_id), a_consumir: m.product_uom_qty, consumido: m.quantity, estado: m.state }));
-      if (accion === "mo_ver") return new Response(JSON.stringify({ ok: true, accion, mo: { id: mo.id, estado: mo.state, producto: m2oName(mo.product_id), qty: mo.product_qty, producing: mo.qty_producing, lote: m2oName(mo.lot_producing_id) }, componentes: verRaw(raw) }), { headers: cors });
+      if (accion === "mo_ver") {
+        const ml = await call("stock.move.line", "search_read", [[["move_id", "in", mo.move_raw_ids as number[]]]], { fields: ["product_id", "lot_id", "quantity"] }) as Row[];
+        const lotIds = ml.map((l) => Array.isArray(l.lot_id) ? (l.lot_id as unknown[])[0] as number : 0).filter(Boolean);
+        const lots = lotIds.length ? await call("stock.lot", "read", [lotIds], { fields: ["id", "name", "expiration_date"] }) as Row[] : [];
+        const vto = new Map(lots.map((l) => [l.id, l.expiration_date]));
+        const lotes = ml.map((l) => ({ componente: m2oName(l.product_id), lote: m2oName(l.lot_id) || null, cantidad: l.quantity, vence: Array.isArray(l.lot_id) ? vto.get((l.lot_id as unknown[])[0]) || null : null }));
+        return new Response(JSON.stringify({ ok: true, accion, mo: { id: mo.id, estado: mo.state, producto: m2oName(mo.product_id), qty: mo.product_qty, producing: mo.qty_producing, lote: m2oName(mo.lot_producing_id) }, componentes: verRaw(raw), lotes }), { headers: cors });
+      }
+      if (accion === "mo_confirmar" && body.aceptar_vencidos === true && String(mo.state) === "to_close") {
+        const res2 = await call("mrp.production", "button_mark_done", [[mo.id]], { context: { skip_expired: true, skip_consumption: true } });
+        const fin = await call("mrp.production", "read", [[mo.id]], { fields: ["state"] }) as Row[];
+        return new Response(JSON.stringify({ ok: fin[0].state === "done", accion, mo: nombre, estado: fin[0].state, por: quien, vencidos_aceptados: true, wizard: (res2 && typeof res2 === "object") ? (res2 as Row).res_model || res2 : null, componentes: verRaw(await leerRaw()) }), { headers: cors });
+      }
       if (["done", "cancel"].includes(String(mo.state))) throw new Error(`La orden ya está ${mo.state}`);
       const consumos = (body.consumos || {}) as Record<string, number>;
       if (!mo.lot_producing_id && body.lote) {
