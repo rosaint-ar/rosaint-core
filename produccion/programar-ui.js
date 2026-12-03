@@ -120,7 +120,9 @@
     if (firma === S._matFirma) return; S._matFirma = firma;
     try {
       const ahora = new Date().toISOString();
-      const filas = S.mat.faltan.map((x) => ({ clave: 'falta_mp|' + x.c, area: 'materiales', tipo: 'falta_mp', severidad: 'critico', codigo: x.c, fecha_ref: isoLocal(new Date()),
+      const { data: yaAb } = await sb.from('control_alertas').select('clave,primera_vez').eq('tipo', 'falta_mp').eq('estado', 'abierta');
+      const desde = new Map((yaAb || []).map((a) => [a.clave, a.primera_vez]));  // todas las filas llevan primera_vez (upsert multiple)
+      const filas = S.mat.faltan.map((x) => ({ clave: 'falta_mp|' + x.c, primera_vez: desde.get('falta_mp|' + x.c) || ahora, area: 'materiales', tipo: 'falta_mp', severidad: 'critico', codigo: x.c, fecha_ref: isoLocal(new Date()),
         titulo: `Falta ${x.nombre} para el plan de hoy: faltan ${cantMat(x.falta, x.uom)}`, detalle: `Necesita ${cantMat(x.necesita, x.uom)} · hay ${cantMat(x.hay, x.uom)} en Odoo · para ${x.para.map(nombreDe).join(', ')}`,
         href: 'produccion/programar.html', estado: 'abierta', ultima_vez: ahora, resuelta_en: null }));
       if (filas.length) await sb.from('control_alertas').upsert(filas, { onConflict: 'clave' });

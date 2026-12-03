@@ -227,6 +227,8 @@ export async function modoControl() {
   const vivas = new Set(filas.map((f) => f.clave));
   const resueltas = (abiertasAntes || []).filter((a) => String(a.fecha_ref || "") >= desde && !vivas.has(a.clave)).map((a) => a.clave);
   if (resueltas.length) await sb.from("control_alertas").update({ estado: "resuelta", resuelta_en: ahora }).in("clave", resueltas);
+  // "Faltan materiales para el plan de hoy" lo escribe "Programar el día" al abrirse: si no se recalculó hoy, es de otro día y se cierra
+  await sb.from("control_alertas").update({ estado: "resuelta", resuelta_en: ahora }).eq("tipo", "falta_mp").eq("estado", "abierta").lt("fecha_ref", hoyAR);
   const cuenta: Record<string, number> = {}; for (const a of alertas) cuenta[a.tipo] = (cuenta[a.tipo] || 0) + 1;
   return { ok: true, duracion_ms: Date.now() - t0, desde, hoja: (hoja || []).length, ordenes: mos.length, alertas: cuenta, resueltas: resueltas.length, unidades_odoo: [...new Set(mos.map((m) => m2oName(m.product_uom_id)))] };
 }
