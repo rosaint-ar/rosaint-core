@@ -109,6 +109,7 @@
     <button data-t="impuestos">Impuestos</button>
     <button data-t="resultado">Resultado</button>
     <button data-t="balance">Balance</button>
+    <button data-t="personales">Personales</button>
   </div>
   <div class="status" id="status">Leyendo Odoo…</div>
   <div id="root"><div class="loading">Leyendo cuentas, cobros y pagos de Odoo…</div></div>
@@ -124,7 +125,7 @@
   const MES_TXT = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
   const MES_LARGO = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
   const INTERNOS = 'Pagos internos';                 // diario que no es una cuenta real de dinero
-  const COL_CAT = { 'Cobros de clientes': 'var(--ok)', 'Ingresos directos': 'color-mix(in srgb, var(--ok) 55%, var(--cyan))', 'Pagos a proveedores': 'var(--structure)', 'Alquiler': 'color-mix(in srgb, var(--structure) 50%, var(--accent))', 'Servicios públicos': 'color-mix(in srgb, var(--cyan) 60%, var(--structure))', 'Honorarios profesionales': 'color-mix(in srgb, var(--accent) 55%, var(--warn))', 'Servicios de mantenimiento': 'color-mix(in srgb, var(--warn) 55%, var(--structure))', 'Servicios contratados': 'color-mix(in srgb, var(--cyan) 45%, var(--accent))', 'Alquileres no operativos': 'color-mix(in srgb, var(--muted) 55%, var(--accent))', 'Bienes de uso': 'color-mix(in srgb, var(--structure) 40%, var(--ok))', 'Sueldos y honorarios': 'var(--accent)', 'Cadeterías': 'var(--warn)', 'Impuestos': 'var(--hot)', 'Gastos pagados directo': 'var(--cyan)', 'Aportes y retiros': 'var(--muted)', 'Otros': 'color-mix(in srgb, var(--muted) 60%, var(--warn))' };
+  const COL_CAT = { 'Gastos personales': 'color-mix(in srgb, var(--hot) 40%, var(--muted))', 'Cobros de clientes': 'var(--ok)', 'Ingresos directos': 'color-mix(in srgb, var(--ok) 55%, var(--cyan))', 'Pagos a proveedores': 'var(--structure)', 'Alquiler': 'color-mix(in srgb, var(--structure) 50%, var(--accent))', 'Servicios públicos': 'color-mix(in srgb, var(--cyan) 60%, var(--structure))', 'Honorarios profesionales': 'color-mix(in srgb, var(--accent) 55%, var(--warn))', 'Servicios de mantenimiento': 'color-mix(in srgb, var(--warn) 55%, var(--structure))', 'Servicios contratados': 'color-mix(in srgb, var(--cyan) 45%, var(--accent))', 'Alquileres no operativos': 'color-mix(in srgb, var(--muted) 55%, var(--accent))', 'Bienes de uso': 'color-mix(in srgb, var(--structure) 40%, var(--ok))', 'Sueldos y honorarios': 'var(--accent)', 'Cadeterías': 'var(--warn)', 'Impuestos': 'var(--hot)', 'Gastos pagados directo': 'var(--cyan)', 'Aportes y retiros': 'var(--muted)', 'Otros': 'color-mix(in srgb, var(--muted) 60%, var(--warn))' };
 
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const $ = id => document.getElementById(id);
@@ -156,6 +157,9 @@
       const esImpuesto = x => /^(IVA|IIBB|Monotributo|Aut[oó]nomos|Plan |Ganancias|Impuesto|Retenci|Percepci)/i.test(String(x.cuenta || ''));
       D.impuestos_a_pagar = (D.a_pagar || []).filter(esImpuesto);
       D.a_pagar = (D.a_pagar || []).filter(x => !esImpuesto(x));
+      // 4-dic-2026: lo personal del titular (diario «Gastos personales», contactos «Particular») no es deuda del negocio
+      D.personales_a_pagar = D.a_pagar.filter(x => x.personal);
+      D.a_pagar = D.a_pagar.filter(x => !x.personal);
       // agenda de vencimientos del Core (fechas reales de impuestos y cuotas de planes); si falla, la pantalla sigue
       try { const { data: v } = await window.sb.from('vencimientos').select('id, fecha, impuesto, concepto, importe, estado').neq('estado', 'pagado').order('fecha'); D.agenda = v || []; } catch (_) { D.agenda = []; }
       prepararDatos(); render();
@@ -198,7 +202,7 @@
     OBS.splice(0).forEach(o => o.disconnect());
     renderStatus();
     document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.t === st.tab));
-    const fn = { resumen: tResumen, cuentas: tCuentas, flujo: tFlujo, cobrar: tCobrar, pagar: tPagar, impuestos: tImpuestos, resultado: tResultado, balance: tBalance }[st.tab] || tResumen;
+    const fn = { resumen: tResumen, cuentas: tCuentas, flujo: tFlujo, cobrar: tCobrar, pagar: tPagar, impuestos: tImpuestos, resultado: tResultado, balance: tBalance, personales: tPersonales }[st.tab] || tResumen;
     fn();
   }
   document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => { st.tab = b.dataset.t; history.replaceState(null, '', '#' + st.tab); if (D) render(); }));
@@ -475,14 +479,16 @@
         <div class="buckets">${b.map(([l, f, c]) => { const it = L.filter(f); return `<div class="bk ${it.length ? c : ''}"><div class="l">${l}</div><div class="v">${fmt$(sum(it.map(x => x.saldo)))}</div><div class="c">${it.length} comprobante${it.length === 1 ? '' : 's'}</div></div>`; }).join('')}</div>
         <div class="table-wrap tbl-wrap">${tablaPagar(L)}</div>
         ${(D.creditos_proveedores || []).filter(x => x.saldo >= 1).length ? `<div class="nota"><b>A favor nuestro</b> (notas de crédito de proveedores sin aplicar): ${D.creditos_proveedores.filter(x => x.saldo >= 1).map(x => esc(x.contacto) + ' ' + fmt$(x.saldo)).join(' · ')}.</div>` : ''}
+        ${(D.personales_a_pagar || []).length ? `<div class="nota"><b>No incluye gastos personales</b> (${fmt$(sum(D.personales_a_pagar.map(x => x.saldo)))} a pagar): están en <a href="#personales" data-go="personales">Personales</a>.</div>` : ''}
         <div class="nota">Las facturas en dólares muestran el importe en dólares y su equivalente en pesos al tipo de cambio de la factura; al pagarlas cambia según el día.</div>
       </div>
       <div class="grid2 row-gap">
         <div class="panel"><div class="panel-head"><h2>Pagos por mes</h2><span class="hint">proveedores, alquiler, servicios, honorarios, mantenimiento, sueldos y cadeterías</span></div><div class="chart" id="ch-pag"></div></div>
         <div class="panel"><div class="panel-head"><h2>Sueldos y cadeterías</h2></div><div id="sueldos"></div></div>
       </div>`;
-    const cats = ['Pagos a proveedores', 'Alquiler', 'Alquileres no operativos', 'Bienes de uso', 'Servicios públicos', 'Honorarios profesionales', 'Servicios de mantenimiento', 'Servicios contratados', 'Sueldos y honorarios', 'Cadeterías'];
+    const cats = ['Pagos a proveedores', 'Alquiler', 'Bienes de uso', 'Servicios públicos', 'Honorarios profesionales', 'Servicios de mantenimiento', 'Servicios contratados', 'Sueldos y honorarios', 'Cadeterías'];
     apiladas($('ch-pag'), D.meses, cats.map(k => ({ name: k, color: COL_CAT[k], values: D.meses.map((_, i) => sum(D.flujo.filter(f => f.categoria === k && f.cuenta !== INTERNOS).map(f => f.salidas[i]))) })));
+    document.querySelectorAll('[data-go]').forEach(a => a.addEventListener('click', e => { e.preventDefault(); st.tab = a.dataset.go; history.replaceState(null, '', '#' + st.tab); render(); }));
     const sv = D.sin_vincular || [];
     const pend = D.a_pagar.filter(x => /Sueldos|Cadeter/i.test(String(x.cuenta || '')));
     if (pend.length) { $('sueldos').innerHTML = `<table class="tbl"><thead><tr><th>Persona</th><th>Mes</th><th class="num">Falta pagar</th></tr></thead><tbody>${pend.map(x => `<tr><td>${esc(x.contacto)}</td><td class="muted" style="font-size:12px">${esc(x.origen || x.comprobante)}</td><td class="num neg">${fmt$(x.saldo)}</td></tr>`).join('')}
@@ -490,6 +496,43 @@
       <div class="nota">Cada pago queda vinculado al mes de sueldo que dice su referencia; lo que falta es el resto de ese mes.</div>`; }
     else $('sueldos').innerHTML = sv.length ? `<table class="tbl"><thead><tr><th>Persona</th><th>Cuenta</th><th class="num">Devengado = pagado</th><th class="num">Saldo</th></tr></thead><tbody>${sv.map(x => `<tr><td>${esc(x.contacto)}</td><td class="muted" style="font-size:12px">${esc(x.cuenta)}</td><td class="num">${fmt$(x.importe)}</td><td class="num pos">$ 0</td></tr>`).join('')}</tbody></table>
       <div class="nota">Todo lo devengado está pagado. En Odoo los pagos parciales quedaron sin vincular a cada mes: por eso Odoo los muestra "abiertos" aunque el saldo de cada persona es cero.</div>` : '<div class="vacio">Sin sueldos pendientes.</div>';
+  }
+
+  // ================= PERSONALES =================
+  // Gastos personales del titular pagados con plata del negocio. No son gastos del negocio: en Odoo van a la
+  // «Cuenta particular del titular» (3.4, retiros) y al diario «Gastos personales». Por mes de la factura.
+  function tPersonales() {
+    const P = D.personales || { conceptos: [], comprobantes: [], total: 0, a_pagar: 0 };
+    const COLP = { 'Alquiler depto': 'var(--structure)', 'Expensas depto': 'color-mix(in srgb, var(--structure) 45%, var(--muted))', 'Alquiler cochera': 'var(--cyan)', 'Expensas cochera': 'color-mix(in srgb, var(--cyan) 45%, var(--muted))', 'Servicios depto': 'var(--warn)', 'Otros gastos personales': 'var(--muted)' };
+    const N = X.N, th = D.meses.map(m => `<th class="num">${lblMes(m)}</th>`).join('');
+    const tot = D.meses.map((_, i) => sum(P.conceptos.map(c => c.valores[i])));
+    const pend = D.personales_a_pagar || [];
+    let ult = N - 1; while (ult > 0 && !tot[ult]) ult--;   // último mes con gastos
+    $('root').innerHTML = `
+      <div class="kpis">
+        ${kpi('Gastos personales', fmt$(P.total), 'desde marzo · ' + P.comprobantes.length + ' comprobantes', 'main', 'Lo personal pagado o a pagar con plata del negocio')}
+        ${kpi('Pagado', fmt$(P.total - P.a_pagar), 'salió de las cuentas del negocio', '', '')}
+        ${kpi('A pagar', fmt$(P.a_pagar), pend.length ? pend.map(x => esc(x.contacto.split(' ')[0])).join(', ') : 'nada pendiente', P.a_pagar > 0 ? 'warn' : '', '')}
+        ${kpi('Último mes', fmt$(tot[ult] || 0), lblMes(D.meses[ult]), '', '')}
+      </div>
+      <div class="panel"><div class="panel-head"><h2>Gastos personales por mes</h2><span class="hint">no son gastos del negocio · cuenta particular del titular</span></div>
+        <div class="legend" style="margin-bottom:6px">${P.conceptos.map(c => `<span><i style="background:${COLP[c.concepto] || 'var(--muted)'}"></i>${esc(c.concepto)}</span>`).join('')}</div>
+        <div class="chart" id="ch-pers"></div>
+        <div class="table-wrap tbl-wrap" style="margin-top:14px"><table class="tbl"><thead><tr><th>Concepto</th>${th}<th class="num">Total</th></tr></thead><tbody>
+          ${P.conceptos.map(c => `<tr><td>${esc(c.concepto)}</td>${c.valores.map(v => `<td class="num">${v ? fmt$(v) : '<span class="muted">—</span>'}</td>`).join('')}<td class="num"><b>${fmt$(c.total)}</b></td></tr>`).join('')}
+          <tr class="total"><td>Total</td>${tot.map(v => `<td class="num">${v ? fmt$(v) : '—'}</td>`).join('')}<td class="num">${fmt$(P.total)}</td></tr>
+        </tbody></table></div>
+        <div class="nota">Se cuenta por el mes del comprobante. En Odoo: diario <b>Gastos personales</b> y cuentas <b>3.4 Retiros del titular</b>; no entran en el resultado ni en los impuestos.</div>
+      </div>
+      <div class="grid2 row-gap">
+        <div class="panel"><div class="panel-head"><h2>A pagar</h2></div>${pend.length ? tablaPagar(pend, true) : '<div class="vacio">No hay gastos personales pendientes.</div>'}</div>
+        <div class="panel"><div class="panel-head"><h2>Últimos comprobantes</h2><span class="hint">${P.comprobantes.length} en total</span></div>
+          <div class="table-wrap tbl-wrap" style="max-height:420px"><table class="tbl"><thead><tr><th>Fecha</th><th>Concepto</th><th class="num">Importe</th></tr></thead><tbody>
+          ${P.comprobantes.map(c => `<tr><td style="white-space:nowrap">${fecha(c.fecha)}</td><td>${esc(c.ref || c.concepto)}<span class="sub">${esc(String(c.contacto).replace(/ *[(].*$/, ''))} · ${esc(c.comprobante)}</span></td><td class="num">${fmt$c(c.total)}${c.saldo > 0.004 ? ` <span class="chip-s warn">debe ${fmt$(c.saldo)}</span>` : ''}</td></tr>`).join('')}
+          </tbody></table></div></div>
+      </div>`;
+    const draw = () => apiladas($('ch-pers'), D.meses, P.conceptos.map(c => ({ name: c.concepto, color: COLP[c.concepto] || 'var(--muted)', values: c.valores })));
+    draw();
   }
 
   // ================= RESULTADO =================

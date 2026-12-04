@@ -91,8 +91,17 @@ export async function finanzas(body: Rec, ex: Ex, ctx: Rec): Promise<Rec> {
   // Alquiler: el pago va contra el proveedor (a pagar), así que se reconoce por el contacto de las facturas
   // cargadas en "Alquileres Administrativos" (5.3.1.01.040), hoy el locador del galpón.
   const alqPartners = new Set((await sr("account.move.line", [...posted, ["account_id.code", "=", "5.3.1.01.040"]], ["partner_id"])).map(l => m2oId(l.partner_id)).filter(Boolean));
+  // 4-dic-2026: lo PERSONAL del titular (no es gasto del negocio): compras del diario «Gastos personales» (GPT) y
+  // contactos con la etiqueta «Particular» (OJO: «Personal» es la de los empleados). Sus pagos van a la categoría «Gastos personales» (antes se mezclaban con
+  // «Alquileres no operativos» y con «Servicios públicos», que comparte la cuenta de deuda con el galpón).
+  const persPartners = new Set((await sr("res.partner", [["category_id.name", "=", "Particular"]], ["id"], { context: { active_test: false } })).map(p => p.id as number));
+  const gptJ = ((await sr("account.journal", [...emp, ["code", "=", "GPT"]], ["id"]))[0]?.id as number | undefined) || 0;
+  const gptPay = gptJ ? await sr("account.move.line", [...posted, ["journal_id", "=", gptJ], ["account_type", "=", "liability_payable"]], ["matched_debit_ids"]) : [];
+  const parcIds = gptPay.flatMap(l => (l.matched_debit_ids as number[]) || []);
+  const lineasPersonales = new Set<number>(parcIds.length ? (await sr("account.partial.reconcile", [["id", "in", parcIds]], ["debit_move_id"])).map(p => m2oId(p.debit_move_id) as number) : []);
+  const esPersonalCp = (cp: Rec) => lineasPersonales.has(cp.id as number) || (cp.account_type === "liability_payable" && persPartners.has(m2oId(cp.partner_id) as number));
   // 16-nov-2026: alquileres que no son del galpón (depto, no operativo) y bienes de uso ya no caen en "Pagos a proveedores"
-  const catCp = (cp: Rec) => { const cod = codigo(m2oName(cp.account_id)); if (cp.account_type === "liability_payable" && alqPartners.has(m2oId(cp.partner_id))) return "Alquiler"; if (cod.startsWith("2.1.1.01.05")) return "Alquileres no operativos"; if (cod.startsWith("2.1.1.01.08")) return "Bienes de uso"; return categoria(cod, String(cp.account_type || "")); };
+  const catCp = (cp: Rec) => { if (esPersonalCp(cp)) return "Gastos personales"; const cod = codigo(m2oName(cp.account_id)); if (cp.account_type === "liability_payable" && alqPartners.has(m2oId(cp.partner_id))) return "Alquiler"; if (cod.startsWith("2.1.1.01.05")) return "Alquileres no operativos"; if (cod.startsWith("2.1.1.01.08")) return "Bienes de uso"; return categoria(cod, String(cp.account_type || "")); };
   const cpPorMov: Record<number, Rec[]> = {}; for (const l of lCp) (cpPorMov[m2oId(l.move_id) as number] ||= []).push(l);
   const liqPorMov: Record<number, Rec[]> = {}; for (const l of lLiq) (liqPorMov[m2oId(l.move_id) as number] ||= []).push(l);
 
@@ -160,14 +169,15 @@ export async function finanzas(body: Rec, ex: Ex, ctx: Rec): Promise<Rec> {
     ["move_id", "account_id", "account_type", "partner_id", "date", "date_maturity", "balance", "amount_residual", "amount_residual_currency", "currency_id", "name"]);
   const movAb = [...new Set(abiertos.map(l => m2oId(l.move_id)).filter((x): x is number => !!x))];
   const infoMov: Record<number, Rec> = {};
-  if (movAb.length) for (const m of await sr("account.move", [["id", "in", movAb]], ["name", "move_type", "invoice_date", "invoice_date_due", "amount_total", "invoice_origin", "ref"])) infoMov[m.id as number] = m;
+  if (movAb.length) for (const m of await sr("account.move", [["id", "in", movAb]], ["name", "move_type", "invoice_date", "invoice_date_due", "amount_total", "invoice_origin", "ref", "journal_id"])) infoMov[m.id as number] = m;
   const dias = (f: string) => Math.round((Date.parse(hoy) - Date.parse(f)) / 86400000);
   const item = (l: Rec) => {
     const m = infoMov[m2oId(l.move_id) as number] || {};
     const vence = String(l.date_maturity || m.invoice_date_due || l.date || "");
     const moneda = m2oName(l.currency_id);
     return { comprobante: m.name || m2oName(l.move_id), tipo: m.move_type, contacto: m2oName(l.partner_id), fecha: m.invoice_date || l.date, vence, dias_vencido: vence ? dias(vence) : 0,
-      total: r2((m.amount_total as number) || 0), saldo: r2((l.amount_residual as number) || 0), moneda: moneda && moneda !== "ARS" ? moneda : "", saldo_moneda: moneda && moneda !== "ARS" ? r2((l.amount_residual_currency as number) || 0) : null, origen: m.invoice_origin || m.ref || "" };
+      total: r2((m.amount_total as number) || 0), saldo: r2((l.amount_residual as number) || 0), moneda: moneda && moneda !== "ARS" ? moneda : "", saldo_moneda: moneda && moneda !== "ARS" ? r2((l.amount_residual_currency as number) || 0) : null, origen: m.invoice_origin || m.ref || "",
+      personal: (!!gptJ && m2oId(m.journal_id) === gptJ) || persPartners.has(m2oId(l.partner_id) as number) };
   };
   // Odoo deja renglones abiertos cuando un pago no se vinculó a su factura/devengamiento (pasa con los
   // sueldos: cada pago parcial queda suelto). Por eso se agrupa por cuenta + contacto y manda el NETO.
@@ -188,6 +198,29 @@ export async function finanzas(body: Rec, ex: Ex, ctx: Rec): Promise<Rec> {
     const vence = deuda.map(x => x.vence).sort()[0] || "";
     return [{ comprobante: `Saldo neto (${g.items.length} comprobantes)`, tipo: "neto", contacto: g.contacto, fecha: "", vence, dias_vencido: vence ? dias(vence) : 0, total: 0, saldo: r2(g.neto * signo), moneda: "", saldo_moneda: null, origen: "", cuenta: sinCodigo(g.cuenta) }];
   };
+  // ---------- gastos personales del titular (pestaña «Personales») ----------
+  {
+    const CONC: [string, string][] = [["3.4.1.01.010", "Alquiler depto"], ["5.9.1.01.020", "Alquiler depto"], ["3.4.1.01.020", "Expensas depto"], ["3.4.1.01.030", "Alquiler cochera"], ["3.4.1.01.040", "Expensas cochera"], ["3.4.1.01.050", "Servicios depto"], ["3.4.1.01.090", "Otros gastos personales"]];
+    const ORDEN = ["Alquiler depto", "Expensas depto", "Alquiler cochera", "Expensas cochera", "Servicios depto", "Otros gastos personales"];
+    const domP: Dom = [...posted, ["move_id.move_type", "in", ["in_invoice", "in_refund"]], ["display_type", "=", "product"], "|", ["journal_id", "=", gptJ || -1], ["partner_id", "in", [...persPartners]]];
+    const lp = await sr("account.move.line", domP, ["move_id", "account_id", "balance", "partner_id"]);
+    const mids = [...new Set(lp.map(l => m2oId(l.move_id) as number))];
+    const mi: Record<number, Rec> = {}; if (mids.length) for (const m of await sr("account.move", [["id", "in", mids]], ["name", "ref", "invoice_date", "date", "amount_total", "amount_residual", "invoice_date_due", "partner_id"])) mi[m.id as number] = m;
+    const tabla: Record<string, number[]> = {}; const comp: Record<number, Rec> = {};
+    for (const l of lp) {
+      const cod = codigo(m2oName(l.account_id)); const conc = (CONC.find(c => c[0] === cod) || ["", "Otros gastos personales"])[1];
+      const m = mi[m2oId(l.move_id) as number] || {}; const f = String(m.invoice_date || m.date || ""); const i = idx[f.slice(0, 7)];
+      if (i !== undefined) (tabla[conc] ||= zeros())[i] += (l.balance as number) || 0;
+      const c = (comp[m.id as number] ||= { comprobante: m.name, ref: m.ref || "", fecha: f, vence: m.invoice_date_due || f, contacto: m2oName(m.partner_id), concepto: conc, total: r2((m.amount_total as number) || 0), saldo: r2((m.amount_residual as number) || 0) });
+      if (c.concepto !== conc) c.concepto = "Varios";
+    }
+    const lista = Object.values(comp).sort((a, b) => String(b.fecha).localeCompare(String(a.fecha)));
+    out.personales = {
+      conceptos: ORDEN.filter(k => tabla[k]).map(k => ({ concepto: k, valores: tabla[k].map(r2), total: r2(tabla[k].reduce((s, v) => s + v, 0)) })),
+      comprobantes: lista, total: r2(lista.reduce((s, c) => s + (c.total as number), 0)), a_pagar: r2(lista.reduce((s, c) => s + (c.saldo as number), 0)),
+      retiros_contables: r2((await sr("account.move.line", [...posted, ["account_id.code", "=like", "3.4.%"]], ["balance"])).reduce((s, l) => s + ((l.balance as number) || 0), 0)),
+    };
+  }
   out.a_cobrar = gl.filter(g => g.tipo === "asset_receivable" && g.neto > 0.005).flatMap(g => docs(g, 1)).sort((a, b) => a.vence.localeCompare(b.vence));
   out.creditos_clientes = gl.filter(g => g.tipo === "asset_receivable" && g.neto < -0.005).map(g => ({ contacto: g.contacto, cuenta: g.cuenta, saldo: -g.neto, items: g.items }));
   // a pagar: por contacto con saldo neto a pagar; se listan sus comprobantes abiertos

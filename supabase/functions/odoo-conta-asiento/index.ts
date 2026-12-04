@@ -1420,7 +1420,8 @@ const HONORARIOS: Record<string, Honorario> = {
   // Pago 05/11/2026 $300.000 por Mercado Pago (usuario MP 86429074). Quedan $400.000.
   "ruani_181": { partner: 1929, resp_afip: 4, numero: "00003-00000181", fecha: "2026-10-20", vto: "2026-10-22", total: 700000,
     detalle: "Honorarios profesionales enero a agosto 2026",
-    pagos: [{ fecha: "2026-11-05", importe: 300000, diario: 42, metodo: 22 }] },
+    // 19/11/2026 $100.000 por MP (operación 189396592781, usuario 86429074). Quedan $300.000.
+    pagos: [{ fecha: "2026-11-05", importe: 300000, diario: 42, metodo: 22 }, { fecha: "2026-11-19", importe: 100000, diario: 42, metodo: 22 }] },
 };
 async function honorarios_ordenar(dry: boolean): Promise<Rec> {
   const acc = (await ex("account.account", "read", [[CTA_HON_EXT.id], ["code", "name"]]) as Rec[])[0];
@@ -1521,6 +1522,154 @@ async function honorarios_previos(body: Rec): Promise<Rec> {
   return { ok: !!fin.reconciled, asiento: deuda[0], pagos_nuevos: nuevos, deuda_vieja: fin };
 }
 
+// Lote "retiros_titular" (19-nov-2026): CUENTA PARTICULAR DEL TITULAR. Gastos personales de Diego pagados con plata del
+// negocio (alquiler y expensas del depto Mendoza 2776, alquiler y expensas de la cochera de Mendoza 2774, y lo personal que
+// aparezca). No son gastos del negocio: son RETIROS del titular y van al patrimonio neto (grupo 3.4), así no tocan el
+// resultado ni ningún impuesto. Se siguen cargando como compra sin comprobante (diario CSC) a nombre de quien cobra, para
+// tener la cuenta corriente y los vencimientos; solo cambia la cuenta del renglón.
+// El alquiler del depto que estaba en 5.9.1.01.020 «Alquileres varios» se pasa con UN asiento de reclasificación con fecha
+// de hoy (no se toca ningún comprobante ni período ya cargado; pedido de Diego: «que no toque lo contable presentado»).
+const RETIROS_CTAS = [
+  { code: "3.4.1.01.010", name: "Retiros del titular - Alquiler depto" },
+  { code: "3.4.1.01.020", name: "Retiros del titular - Expensas depto" },
+  { code: "3.4.1.01.030", name: "Retiros del titular - Alquiler cochera" },
+  { code: "3.4.1.01.040", name: "Retiros del titular - Expensas cochera" },
+  { code: "3.4.1.01.050", name: "Retiros del titular - Servicios depto" },   // luz, agua y gas del depto (19-nov-2026)
+  { code: "3.4.1.01.090", name: "Retiros del titular - Otros gastos personales" },
+];
+const RETIROS_RECLASIF = { ref: "RETIROS-RECLASIF-ALQ-DEPTO", fecha: "2026-11-19", partner: 4260, de: "5.9.1.01.020", a: "3.4.1.01.010" };
+async function retiros_titular(body: Rec): Promise<Rec> {
+  const dry = !!body.dry_run; const log: Rec[] = [];
+  // grupo 3.4 (para que el balance las muestre juntas)
+  const g = await ex("account.group", "search_read", [[["code_prefix_start", "=", "3.4"], ["company_id", "=", C]]], { fields: ["id", "name"] }) as Rec[];
+  if (!g.length) { log.push({ crear_grupo: "3.4 Cuenta particular del titular" }); if (!dry) await ex("account.group", "create", [{ name: "Cuenta particular del titular", code_prefix_start: "3.4", code_prefix_end: "3.4", company_id: C }]); }
+  for (const a of RETIROS_CTAS) {
+    const ya = await ex("account.account", "search_read", [[["code", "=", a.code], ["company_ids", "in", [C]]]], { fields: ["id", "name"] }) as Rec[];
+    if (ya.length) { log.push({ cuenta_existente: a.code }); continue; }
+    log.push({ crear_cuenta: a.code, nombre: a.name, tipo: "equity" });
+    if (!dry) await ex("account.account", "create", [{ code: a.code, name: a.name, account_type: "equity", reconcile: false, company_ids: [[6, 0, [C]]] }]);
+  }
+  // reclasificación del alquiler del depto: el saldo de 5.9.1.01.020 de Lisandro, al día de hoy
+  const r = RETIROS_RECLASIF;
+  const ya = await ex("account.move", "search_read", [[["ref", "=", r.ref], ["company_id", "=", C], ["state", "!=", "cancel"]]], { fields: ["name", "state", "amount_total"] }) as Rec[];
+  if (ya.length) { log.push({ reclasificacion_ya_existe: ya[0] }); return { ok: true, dry_run: dry, log }; }
+  const de = await cuenta(r.de);
+  const ls = await ex("account.move.line", "search_read", [[["account_id", "=", de], ["parent_state", "=", "posted"], ["company_id", "=", C], ["date", "<=", r.fecha]]], { fields: ["balance", "partner_id"] }) as Rec[];
+  const otros = ls.filter(l => m2o(l.partner_id) !== r.partner);
+  if (otros.length) return { ok: false, error: "en " + r.de + " hay movimientos de otros contactos: revisar antes", otros };
+  const saldo = r2(ls.reduce((s, l) => s + (l.balance as number), 0));
+  log.push({ reclasificar: r.ref, fecha: r.fecha, de: r.de, a: r.a, importe: saldo, renglones_origen: ls.length });
+  if (dry || saldo === 0) return { ok: true, dry_run: dry, log };
+  const a = await cuenta(r.a); if (!a) return { ok: false, error: "no encuentro " + r.a };
+  const diario = await ex("account.journal", "search_read", [[["company_id", "=", C], ["type", "=", "general"], ["code", "in", ["MISC", "VARIO", "Vario"]]]], { fields: ["id"] }) as Rec[];
+  const glosa = "Alquiler depto Mendoza 2776 (Lisandro Redondo) mar–nov 2026: es gasto personal del titular, pasa a Retiros";
+  const mid = await ex("account.move", "create", [{ move_type: "entry", journal_id: diario[0].id, date: r.fecha, ref: r.ref, company_id: C,
+    line_ids: [[0, 0, { account_id: a, partner_id: r.partner, name: glosa, debit: saldo, credit: 0 }], [0, 0, { account_id: de, partner_id: r.partner, name: glosa, debit: 0, credit: saldo }]] }]) as number;
+  await ex("account.move", "action_post", [[mid]]);
+  log.push({ asiento: (await ex("account.move", "read", [[mid], ["name", "date", "state", "amount_total"]]) as Rec[])[0] });
+  return { ok: true, dry_run: dry, log };
+}
+
+// Lote "personales_gpt" (4-dic-2026): separa lo PERSONAL del titular en Odoo, sin tocar montos, fechas, cuentas ni pagos.
+// Pedido de Diego: «lo del negocio no lleva distinción (Odoo es para eso), lo personal sí», textos cortos «qué es · período».
+//   · Diario de compras «Gastos personales» (GPT), sin documentos AFIP (fuera del libro IVA).
+//   · Etiqueta de contacto «Personal» en los contactos 100% personales.
+//   · Cada compra sin comprobante personal (CSC) pasa al diario GPT: se desvincula el pago, borrador, diario nuevo
+//     (name '/' → número GPT nuevo), texto nuevo en referencia y renglón, se valida y se vuelve a vincular con LAS MISMAS
+//     líneas de pago. Verifica que el saldo pendiente quede igual que antes; si no, frena.
+//   · Las FA-C de Lisandro (facturas reales con CAE) se quedan en su diario: solo cambia la referencia.
+const GPT = { code: "GPT", name: "Gastos personales" };
+const ETIQ_PERSONAL = "Particular";   // OJO: «Personal» ya existe y es la de los EMPLEADOS (Daiana, Lucía, Sebastián)
+const PARTNERS_PERSONALES = [4260, 4804, 4805, 4806];   // Lisandro Redondo, Héctor Daniele, Ricardo Buono, Litoral Gas
+const A_GPT: Record<string, string> = {
+  "CSC/2026/03/0002": "Alquiler depto · mar–may 2026", "CSC/2026/05/0002": "Alquiler depto · antes de jun 2026",
+  "CSC/2026/08/0002": "Alquiler depto · ago 2026 (resto)", "CSC/2026/09/0002": "Alquiler depto · sep 2026",
+  "CSC/2026/10/0003": "Alquiler depto · oct 2026", "CSC/2026/11/0002": "Alquiler depto · nov 2026",
+  "CSC/2026/04/0005": "Alquiler cochera · abr 2026", "CSC/2026/05/0006": "Alquiler cochera · may 2026",
+  "CSC/2026/06/0006": "Alquiler cochera · jun 2026", "CSC/2026/07/0006": "Alquiler cochera · jul 2026",
+  "CSC/2026/08/0006": "Alquiler cochera · ago 2026", "CSC/2026/09/0006": "Alquiler cochera · sep 2026",
+  "CSC/2026/10/0007": "Alquiler cochera · oct 2026", "CSC/2026/11/0008": "Alquiler cochera · nov 2026",
+  "CSC/2026/06/0007": "Expensas depto · may 2026", "CSC/2026/11/0009": "Expensas depto · sep–oct 2026",
+  "CSC/2026/06/0008": "Expensas cochera · may 2026", "CSC/2026/07/0007": "Expensas cochera · jun 2026",
+  "CSC/2026/10/0008": "Expensas cochera · sep 2026", "CSC/2026/11/0010": "Expensas cochera · oct 2026",
+  "CSC/2026/04/0006": "Gas depto · abr 2026", "CSC/2026/04/0007": "Gas depto · regularización ATC-596509 (abr)",
+  "CSC/2026/05/0007": "Gas depto · may 2026", "CSC/2026/06/0009": "Gas depto · regularización ATC-596509 (jun)",
+  "CSC/2026/06/0010": "Gas depto · jun 2026", "CSC/2026/07/0008": "Gas depto · regularización ATC-596509 (jul)",
+  "CSC/2026/07/0009": "Gas depto · jul 2026", "CSC/2026/09/0007": "Gas depto · ago–sep 2026",
+  "CSC/2026/10/0009": "Gas depto · oct 2026", "CSC/2026/11/0011": "Gas depto · nov 2026",
+  "CSC/2026/04/0008": "Agua depto · deuda anterior (abr)", "CSC/2026/05/0008": "Agua depto · bim. 03/2026",
+  "CSC/2026/05/0009": "Agua depto · deuda anterior (may)", "CSC/2026/09/0008": "Agua depto · bim. 05/2026",
+  "CSC/2026/04/0009": "Luz depto · bim. 02/2026",
+};
+const REF_FAC: Record<string, string> = {
+  "FA-C 00002-00000034": "Alquiler depto · jun 2026", "FA-C 00002-00000035": "Alquiler depto · jun 2026",
+  "FA-C 00002-00000042": "Alquiler depto · jul 2026", "FA-C 00002-00000047": "Alquiler depto · ago 2026",
+};
+async function personales_gpt(body: Rec): Promise<Rec> {
+  if (body.fix_fecha) {   // repone la fecha contable de una compra ya pasada a GPT (desvincula, borrador, fecha, valida, revincula)
+    const { name, fecha } = body.fix_fecha as Rec;
+    const m = (await ex("account.move", "search_read", [[["name", "=", name], ["company_id", "=", C]]], { fields: ["id", "date", "amount_residual"] }) as Rec[])[0];
+    const lp = (await ex("account.move.line", "search_read", [[["move_id", "=", m.id], ["account_id.account_type", "=", "liability_payable"]]], { fields: ["id", "matched_debit_ids"] }) as Rec[])[0];
+    const parc = (lp.matched_debit_ids as number[]).length ? await ex("account.partial.reconcile", "read", [lp.matched_debit_ids, ["debit_move_id"]]) as Rec[] : [];
+    const contra = [...new Set(parc.map(p => m2o(p.debit_move_id) as number))];
+    if (contra.length) await ex("account.move.line", "remove_move_reconcile", [[lp.id]]);
+    await ex("account.move", "button_draft", [[m.id]]); await ex("account.move", "write", [[m.id], { date: fecha }]); await ex("account.move", "action_post", [[m.id]]);
+    const lp2 = (await ex("account.move.line", "search_read", [[["move_id", "=", m.id], ["account_id.account_type", "=", "liability_payable"]]], { fields: ["id"] }) as Rec[])[0];
+    if (contra.length) await ex("account.move.line", "reconcile", [[lp2.id, ...contra]]);
+    return { ok: true, fix: (await ex("account.move", "read", [[m.id], ["name", "date", "amount_residual", "state"]]) as Rec[])[0], antes: m.date };
+  }
+  const dry = !!body.dry_run; const solo = body.solo ? [String(body.solo)] : null; const log: Rec[] = [];
+  // diario
+  let dj = await ex("account.journal", "search_read", [[["company_id", "=", C], ["code", "=", GPT.code]]], { fields: ["id", "name"] }) as Rec[];
+  if (!dj.length) { log.push({ crear_diario: GPT }); if (!dry) { const cta = await cuenta("3.4.1.01.090");
+    const id = await ex("account.journal", "create", [{ name: GPT.name, code: GPT.code, type: "purchase", company_id: C, l10n_latam_use_documents: false, default_account_id: cta }]) as number; dj = [{ id }]; } }
+  const J = dj.length ? dj[0].id as number : 0;
+  // etiqueta
+  let et = await ex("res.partner.category", "search_read", [[["name", "=", ETIQ_PERSONAL]]], { fields: ["id"] }) as Rec[];
+  if (!et.length) { log.push({ crear_etiqueta: ETIQ_PERSONAL }); if (!dry) et = [{ id: await ex("res.partner.category", "create", [{ name: ETIQ_PERSONAL }]) }]; }
+  if (!dry && et.length) await ex("res.partner", "write", [PARTNERS_PERSONALES, { category_id: [[4, et[0].id]] }]);
+  if (!dry) { const vieja = await ex("res.partner.category", "search_read", [[["name", "=", "Personal"]]], { fields: ["id"] }) as Rec[]; if (vieja.length) await ex("res.partner", "write", [PARTNERS_PERSONALES, { category_id: [[3, vieja[0].id]] }]); }   // saca la etiqueta de empleados puesta por error el 4/12
+  log.push({ etiqueta_en: PARTNERS_PERSONALES });
+  // FA-C: solo referencia
+  if (!solo) for (const [n, ref] of Object.entries(REF_FAC)) {
+    const m = (await ex("account.move", "search_read", [[["name", "=", n], ["partner_id", "=", 4260], ["company_id", "=", C]]], { fields: ["id", "ref"] }) as Rec[])[0];
+    if (!m) { log.push({ fac: n, error: "no existe" }); continue; }
+    if (m.ref !== ref && !dry) await ex("account.move", "write", [[m.id], { ref }]);
+    log.push({ fac: n, ref });
+  }
+  // compras sin comprobante → GPT
+  const nombres = solo || Object.keys(A_GPT);
+  for (const n of nombres) {
+    const txt = A_GPT[n]; if (!txt) { log.push({ mov: n, error: "fuera de la tabla" }); continue; }
+    const m = (await ex("account.move", "search_read", [[["name", "=", n], ["company_id", "=", C], ["move_type", "=", "in_invoice"]]], { fields: ["id", "state", "journal_id", "amount_total", "amount_residual", "ref", "date", "partner_id"] }) as Rec[])[0];
+    if (!m) { log.push({ mov: n, error: "no existe (¿ya pasó a GPT?)" }); continue; }
+    if (m2o(m.journal_id) !== 56) { log.push({ mov: n, error: "no está en CSC" }); continue; }
+    const lp = (await ex("account.move.line", "search_read", [[["move_id", "=", m.id], ["account_id.account_type", "=", "liability_payable"]]], { fields: ["id", "matched_debit_ids", "account_id"] }) as Rec[]);
+    if (lp.length !== 1) { log.push({ mov: n, error: "renglones de deuda: " + lp.length }); continue; }
+    const parc = (lp[0].matched_debit_ids as number[]).length ? await ex("account.partial.reconcile", "read", [lp[0].matched_debit_ids, ["debit_move_id", "amount"]]) as Rec[] : [];
+    const contra = [...new Set(parc.map(p => m2o(p.debit_move_id) as number))];
+    const fila: Rec = { mov: n, texto: txt, total: m.amount_total, saldo_antes: m.amount_residual, pagos_vinculados: contra.length };
+    if (dry) { log.push(fila); continue; }
+    if (contra.length) await ex("account.move.line", "remove_move_reconcile", [[lp[0].id]]);
+    await ex("account.move", "button_draft", [[m.id]]);
+    const prods = await ex("account.move.line", "search_read", [[["move_id", "=", m.id], ["display_type", "=", "product"]]], { fields: ["id"] }) as Rec[];
+    await ex("account.move", "write", [[m.id], { name: "/", journal_id: J, ref: txt, line_ids: prods.map(p => [1, p.id, { name: txt }]) }]);
+    await ex("account.move", "write", [[m.id], { date: m.date }]);   // al cambiar de diario Odoo recalcula la fecha contable (la pasaba a fin de mes): se repone la original
+    await ex("account.move", "action_post", [[m.id]]);
+    const lp2 = (await ex("account.move.line", "search_read", [[["move_id", "=", m.id], ["account_id.account_type", "=", "liability_payable"]]], { fields: ["id"] }) as Rec[])[0];
+    if (contra.length) await ex("account.move.line", "reconcile", [[lp2.id, ...contra]]);
+    const fin = (await ex("account.move", "read", [[m.id], ["name", "journal_id", "amount_total", "amount_residual", "state", "date"]]) as Rec[])[0];
+    Object.assign(fila, { nuevo: fin.name, saldo_despues: fin.amount_residual, ok: r2(fin.amount_residual as number) === r2(m.amount_residual as number) && r2(fin.amount_total as number) === r2(m.amount_total as number) && fin.state === "posted" && fin.date === m.date, fecha: fin.date });
+    // memo de los pagos vinculados
+    const pays = contra.length ? await ex("account.move.line", "read", [contra, ["payment_id"]]) as Rec[] : [];
+    if (m2o(m.partner_id) !== 4260) for (const p of pays) if (m2o(p.payment_id)) {   // los pagos de Lisandro ya tienen notas propias
+ try { await ex("account.payment", "write", [[m2o(p.payment_id)], { memo: txt }]); } catch (_) { fila.memo_pago = "no se pudo"; } }
+    log.push(fila);
+    if (!fila.ok) return { ok: false, error: "el saldo no quedó igual: se frena", log };
+  }
+  return { ok: true, dry_run: dry, log };
+}
+
 Deno.serve(async (req: Request) => {
   const h = { "Content-Type": "application/json" };
   const clave = Deno.env.get("CONTROL_CRON_KEY") || "";
@@ -1554,6 +1703,8 @@ Deno.serve(async (req: Request) => {
     if (body.lote === "lisandro_cierre") return new Response(JSON.stringify(await lisandro_cierre(body)), { headers: h });
     if (body.lote === "conciliar_neto") return new Response(JSON.stringify(await conciliar_neto(body)), { headers: h });
     if (body.lote === "lisandro_ajuste") return new Response(JSON.stringify(await lisandro_ajuste(body)), { headers: h });
+    if (body.lote === "personales_gpt") return new Response(JSON.stringify(await personales_gpt(body)), { headers: h });
+    if (body.lote === "retiros_titular") return new Response(JSON.stringify(await retiros_titular(body)), { headers: h });
     if (body.lote === "pago_fecha") return new Response(JSON.stringify(await pago_fecha(body)), { headers: h });
     if (body.lote === "conciliar_sueldos") return new Response(JSON.stringify(await conciliar_sueldos(body)), { headers: h });
     if (body.lote === "sueldo_ajuste") return new Response(JSON.stringify(await sueldo_ajuste(body)), { headers: h });
