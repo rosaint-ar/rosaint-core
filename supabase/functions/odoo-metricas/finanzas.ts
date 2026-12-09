@@ -4,6 +4,8 @@
 //   finanzas_relevar : consultas sueltas para conocer cómo está cargado Odoo.
 //   finanzas_tablero : todo lo que muestra la pantalla Finanzas (saldos, flujo, a cobrar, a pagar,
 //                      pasivos, balance) + un bloque `control` que cruza cada total por dos caminos.
+import { agrupar } from "./compat19.ts";   // puente Odoo 18 ↔ 19 (read_group)
+
 type Rec = Record<string, unknown>;
 type Ex = (model: string, method: string, args: unknown[], kw?: Rec) => Promise<Rec[]>;
 type Dom = unknown[][];
@@ -37,7 +39,7 @@ export async function finanzas(body: Rec, ex: Ex, ctx: Rec): Promise<Rec> {
   const out: Rec = { ok: true, modo: body.modo };
   const safe = async (k: string, f: () => Promise<unknown>) => { try { out[k] = await f(); } catch (e) { out[k] = { error: String((e as Error).message || e) }; } };
   const sr = (model: string, dom: Dom, fields: string[], kw: Rec = {}) => ex(model, "search_read", [dom], { fields, ...kw });
-  const rg = (model: string, dom: Dom, fields: string[], groupby: string[]) => ex(model, "read_group", [dom, fields, groupby], { lazy: false });
+  const rg = (model: string, dom: Dom, fields: string[], groupby: string[]) => agrupar(ex, model, dom, fields, groupby) as Promise<Rec[]>;
   const emp: Dom = [["company_id", "=", C]];
   const posted: Dom = [["company_id", "=", C], ["parent_state", "=", "posted"]];
   const mov = (tipos: string[], extra: Dom = []): Dom => [["company_id", "=", C], ["state", "=", "posted"], ["move_type", "in", tipos], ...extra];

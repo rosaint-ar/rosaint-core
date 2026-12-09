@@ -90,7 +90,8 @@ async function vivo(body: Rec, ex: Ex): Promise<Rec> {
   const equipo = [...new Set(internos.map((u) => m2oId(u.partner_id)).filter(Boolean))];
   const ids = (Array.isArray(body.ids) ? body.ids : []).map(Number).filter((n) => n > 0).slice(0, 50);
   if (!ids.length) return { ok: true, internos: equipo };
-  const F = ["name", "commercial_partner_id", "mobile", "phone", "city"];
+  // Odoo 19 eliminó `mobile`: el teléfono quedó todo en `phone` (ver odoo-19-renombres-api)
+  const F = ["name", "commercial_partner_id", "phone", "city"];
   const cs = await ex("res.partner", "read", [ids], { fields: F });
   const cuentasIds = [...new Set(cs.map((c) => m2oId(c.commercial_partner_id)).filter((x) => x && !ids.includes(x as number)))] as number[];
   const ks = cuentasIds.length ? await ex("res.partner", "read", [cuentasIds], { fields: F }) : [];
@@ -99,7 +100,7 @@ async function vivo(body: Rec, ex: Ex): Promise<Rec> {
   const contactos = cs.map((c) => {
     const cid = m2oId(c.commercial_partner_id) ?? (c.id as number), k = por[cid] || c;
     return { id: c.id, cuenta: cid, nombre: k.name || c.name, persona: cid !== c.id ? c.name : "",
-      tel: c.mobile || k.mobile || c.phone || k.phone || "", ciudad: k.city || c.city || "" };
+      tel: c.phone || k.phone || "", ciudad: k.city || c.city || "" };
   });
   return { ok: true, internos: equipo, contactos };
 }

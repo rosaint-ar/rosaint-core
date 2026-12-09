@@ -31,6 +31,53 @@ async function uid(): Promise<number> {
   if (!u || typeof u !== "number") throw new Error("Auth Odoo fallida");
   return (_uid = u);
 }
+// ── Odoo 19: read_group → formatted_read_group ──────────────────────────────────────
+// Cambia el orden de los argumentos, los agregados se piden "campo:sum", no acepta `lazy`
+// y los grupos por fecha vuelven como [iso, texto] y sin __range. `agrupar` habla con las
+// dos versiones y devuelve siempre el formato de la vieja. Ver odoo-19-renombres-api.
+let _serieOdoo: number | null = null;
+async function serieOdoo(): Promise<number> {
+  if (_serieOdoo === null) {
+    try {
+      let _od = String(Deno.env.get("ODOO_URL") ?? "");
+      while (_od.endsWith("/")) _od = _od.slice(0, -1);
+      const r = await fetch(_od + "/jsonrpc", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service: "common", method: "version", args: [] }, id: 1 }),
+      });
+      const j = await r.json();
+      const m = String(j?.result?.server_serie ?? "18").match(/\d+/);
+      _serieOdoo = m ? Number(m[0]) : 18;
+    } catch { _serieOdoo = 18; }
+  }
+  return _serieOdoo;
+}
+// deno-lint-ignore no-explicit-any
+type ExecOdoo = (model: string, method: string, args: unknown[], kw?: Record<string, unknown>) => Promise<any>;
+// deno-lint-ignore no-explicit-any
+async function agrupar(exec: ExecOdoo, model: string, dom: unknown[], campos: string[], groupby: string[], kw: Record<string, unknown> = {}): Promise<any[]> {
+  if (await serieOdoo() < 19) return await exec(model, "read_group", [dom, campos, groupby], { lazy: false, ...kw });
+  const agg = [...campos.map((c) => c.includes(":") ? c : c + ":sum"), "__count"];
+  // deno-lint-ignore no-explicit-any
+  const filas = await exec(model, "formatted_read_group", [dom, groupby, agg], kw) as Record<string, any>[];
+  return filas.map((f) => {
+    // deno-lint-ignore no-explicit-any
+    const o: Record<string, any> = { __count: f.__count ?? 0 };
+    for (const g of groupby) {
+      const v = f[g];
+      if (g.includes(":") && Array.isArray(v)) {
+        o[g] = v[1];                                    // el texto, igual que lo devolvía la 18
+        const campo = g.split(":")[0];
+        // deno-lint-ignore no-explicit-any
+        const conds = (((f.__extra_domain as unknown[]) || []).filter((x) => Array.isArray(x) && x[0] === campo)) as any[][];
+        o.__range = { ...(o.__range || {}), [g]: { from: conds.find((c) => c[1] === ">=")?.[2], to: conds.find((c) => c[1] === "<")?.[2] } };
+      } else o[g] = v;
+    }
+    for (const a of agg) if (a !== "__count") o[a.slice(0, a.lastIndexOf(":"))] = f[a];
+    return o;
+  });
+}
+
 const ex = async (model: string, method: string, args: unknown[], kw: Rec = {}) =>
   rpc("object", "execute_kw", [ODOO_DB, await uid(), ODOO_KEY, model, method, args, { ...kw, context: { ...CTX, ...((kw.context as Rec) || {}) } }]);
 
@@ -131,7 +178,10 @@ async function partnerDe(n: N, dry: boolean): Promise<number> {
   const ya = await ex("res.partner", "search_read", [[["vat", "in", [n.alta.vat, n.alta.vat.replace(/[^0-9]/g, "")]]]], { fields: ["id"], context: { active_test: false } }) as Rec[];
   if (ya.length) return ya[0].id as number;
   if (dry) return 0;
-  return await ex("res.partner", "create", [{ name: n.alta.name, vat: n.alta.vat, is_company: true, l10n_latam_identification_type_id: 4, l10n_ar_afip_responsibility_type_id: 1, country_id: 10, supplier_rank: 1, street: n.alta.street || false, city: n.alta.city || false }]) as number;
+  // Odoo 19 dejó `is_company` de solo lectura: al crear lo ignora, hay que escribirlo aparte
+  const _pid = await ex("res.partner", "create", [{ name: n.alta.name, vat: n.alta.vat, is_company: true, l10n_latam_identification_type_id: 4, l10n_ar_afip_responsibility_type_id: 1, country_id: 10, supplier_rank: 1, street: n.alta.street || false, city: n.alta.city || false }]) as number;
+  await ex("res.partner", "write", [[_pid], { is_company: true }]);
+  return _pid;
 }
 const TAX_IVA = 188, TAX_INT = 149, TAX_PERC = 195, PROD_GRAV = 256, CTA_MOVILIDAD = 766;
 const r2 = (x: number) => Math.round(x * 100) / 100;
@@ -403,7 +453,12 @@ async function personales(body: Rec): Promise<Rec> {
   }
   const prod = await ex("product.product", "search_read", [[["default_code", "=", "GN01"]]], { fields: ["id"] }) as Rec[];
   if (dry) return { ok: true, dry_run: true, proveedor: partner ? ya[0].name : "crear " + p.proveedor.name, p };
-  if (!partner) partner = await ex("res.partner", "create", [{ name: p.proveedor.name, vat: p.proveedor.vat, is_company: /S\.A\./.test(p.proveedor.name), country_id: 10, l10n_latam_identification_type_id: 4, l10n_ar_afip_responsibility_type_id: 1, supplier_rank: 1 }]) as number;
+  if (!partner) {
+    // Odoo 19 dejó `is_company` de solo lectura: al crear lo ignora, hay que escribirlo aparte
+    const _esEmp = /S\.A\./.test(p.proveedor.name);
+    partner = await ex("res.partner", "create", [{ name: p.proveedor.name, vat: p.proveedor.vat, is_company: _esEmp, country_id: 10, l10n_latam_identification_type_id: 4, l10n_ar_afip_responsibility_type_id: 1, supplier_rank: 1 }]) as number;
+    if (_esEmp) await ex("res.partner", "write", [[partner], { is_company: true }]);
+  }
   const id = await ex("account.move", "create", [{ move_type: "in_invoice", partner_id: partner, journal_id: 33, l10n_latam_document_type_id: 6, l10n_latam_document_number: p.numero,
     invoice_date: p.fecha, date: p.fecha, company_id: C, invoice_line_ids: [[0, 0, { product_id: prod[0].id, quantity: 1, price_unit: p.total, tax_ids: [[6, 0, [178]]] }]] }]) as number;
   const m = (await ex("account.move", "read", [[id], ["amount_total", "amount_tax"]]) as Rec[])[0];
@@ -851,7 +906,7 @@ async function aut_plan_w830182(body: Rec): Promise<Rec> {
   if (ya.length) return { ok: true, ya_existia: ya };
   const acc = await ex("account.account", "search_read", [[["code", "in", ["2.1.3.05.010", "5.5.1.01.040", PLAN_AUT2.cuenta]], ["company_ids", "in", [C]]]], { fields: ["id", "code"] }) as Rec[];
   const id: Rec = {}; for (const a of acc) id[a.code as string] = a.id;
-  const g = await ex("account.move.line", "read_group", [[["account_id", "=", id["2.1.3.05.010"]], ["parent_state", "=", "posted"]], ["balance:sum"], []]) as Rec[];
+  const g = await agrupar(ex, "account.move.line", [["account_id", "=", id["2.1.3.05.010"]], ["parent_state", "=", "posted"]], ["balance:sum"], []) as Rec[];
   const saldo = r2(-((g[0]?.balance as number) || 0)), dif = r2(PLAN_AUT2.total - saldo);
   if (saldo <= 0 || Math.abs(dif) > 150000) return { ok: false, error: "el saldo de Autónomos a pagar no es el esperado", saldo, dif };
   if (dry) return { ok: true, dry_run: true, saldo_autonomos: saldo, intereses_actualizacion: dif, plan: PLAN_AUT2.total, crea_cuenta: !id[PLAN_AUT2.cuenta] };
@@ -1545,8 +1600,11 @@ const RETIROS_CTAS = [
 const RETIROS_RECLASIF = { ref: "RETIROS-RECLASIF-ALQ-DEPTO", fecha: "2026-11-19", partner: 4260, de: "5.9.1.01.020", a: "3.4.1.01.010" };
 async function retiros_titular(body: Rec): Promise<Rec> {
   const dry = !!body.dry_run; const log: Rec[] = [];
-  // grupo 3.4 (para que el balance las muestre juntas)
-  const g = await ex("account.group", "search_read", [[["code_prefix_start", "=", "3.4"], ["company_id", "=", C]]], { fields: ["id", "name"] }) as Rec[];
+  // grupo 3.4 (para que el balance las muestre juntas). La 19 eliminó los grupos de cuentas:
+  // ahora el balance las agrupa por el código, así que no hay nada que crear.
+  const g = await serieOdoo() < 19
+    ? await ex("account.group", "search_read", [[["code_prefix_start", "=", "3.4"], ["company_id", "=", C]]], { fields: ["id", "name"] }) as Rec[]
+    : [{ id: 0, name: "la 19 agrupa por código, sin grupos de cuentas" }] as Rec[];
   if (!g.length) { log.push({ crear_grupo: "3.4 Cuenta particular del titular" }); if (!dry) await ex("account.group", "create", [{ name: "Cuenta particular del titular", code_prefix_start: "3.4", code_prefix_end: "3.4", company_id: C }]); }
   for (const a of RETIROS_CTAS) {
     const ya = await ex("account.account", "search_read", [[["code", "=", a.code], ["company_ids", "in", [C]]]], { fields: ["id", "name"] }) as Rec[];

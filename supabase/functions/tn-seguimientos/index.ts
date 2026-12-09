@@ -140,7 +140,7 @@ _servirConGuardia(async (req: Request) => {
     try { const dl = await odooExec(uid, "sale.order.line", "search_read", [[["order_id", "in", oids], ["is_delivery", "=", true]]], { fields: ["order_id", "name"] }) as Rec[]; for (const l of dl) { const oid = Array.isArray(l.order_id) ? (l.order_id as unknown[])[0] as number : 0; lineByOrder[oid] = String(l.name || ""); } } catch (_e) { /* */ }
     const partnerIds = [...new Set(odooOrders.map((o) => Array.isArray(o.partner_id) ? (o.partner_id as unknown[])[0] as number : null).filter((x): x is number => x != null))];
     const pmap: Record<number, Rec> = {};
-    try { const ps = await odooExec(uid, "res.partner", "read", [partnerIds], { fields: ["id", "name", "mobile", "phone", "city", "state_id"] }) as Rec[]; for (const p of ps) pmap[p.id as number] = p; } catch (_e) { /* */ }
+    try { const ps = await odooExec(uid, "res.partner", "read", [partnerIds], { fields: ["id", "name", "phone", "city", "state_id"] } /* Odoo 19 eliminó `mobile`: todo en `phone` */) as Rec[]; for (const p of ps) pmap[p.id as number] = p; } catch (_e) { /* */ }
     const prodByOrder: Record<number, Rec[]> = {};
     const allProdIds = new Set<number>();
     try { const ls = await odooExec(uid, "sale.order.line", "search_read", [[["order_id", "in", oids], ["is_delivery", "=", false], ["display_type", "=", false]]], { fields: ["order_id", "name", "product_uom_qty", "qty_delivered", "product_id"] }) as Rec[]; for (const l of ls) { const oid = Array.isArray(l.order_id) ? (l.order_id as unknown[])[0] as number : 0; const nm = String(l.name || "").toLowerCase(); if (/descuento|env[ií]o|gratuit|free|reembolso/.test(nm)) continue; (prodByOrder[oid] ||= []).push(l); const pidp = Array.isArray(l.product_id) ? (l.product_id as unknown[])[0] as number : null; if (pidp) allProdIds.add(pidp); } } catch (_e) { /* */ }
@@ -222,7 +222,7 @@ _servirConGuardia(async (req: Request) => {
       const p = pid != null ? pmap[pid] : null;
       const nombre = p ? String(p.name || "") : (Array.isArray(o.partner_id) ? String((o.partner_id as unknown[])[1]) : "");
       const tn = tnByOdoo[oid];
-      const telWa = (tn && tn.telefono_wa) ? String(tn.telefono_wa) : normPhone(p ? String(p.mobile || p.phone || "") : "");
+      const telWa = (tn && tn.telefono_wa) ? String(tn.telefono_wa) : normPhone(p ? String(p.phone || "") : "");
       const oLines = prodByOrder[oid] || [];
       const productos = tn ? (tn.productos as Rec[]) : oLines.map(prodFromLine);
       const prov = tn && tn.provincia ? tn.provincia : (p && Array.isArray(p.state_id) ? String((p.state_id as unknown[])[1]) : null);

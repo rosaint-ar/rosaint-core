@@ -498,13 +498,15 @@ async function approve(a: any, b: any, actor: string) {
         throw new Failure(
           "Completá la consulta ARCA antes de crear una ficha fiscal nueva.",
         );
+      // la 19 reemplazó company_type (persona/empresa) por is_company (sí/no), y lo dejó
+      // de solo lectura: al crear lo ignora, así que se marca con un write aparte (ver abajo)
+      const esEmpresa = a.datos.documento_tipo !== 'DNI' && a.cuit.startsWith("3");
       pid = await kw("res.partner", "create", [
         {
           name: p.nombre_propuesto,
           x_studio_nombre_fantasia: a.datos.cartel || false,
           ref: `ROSAINT-ALTA-${a.id}`,
           vat: a.datos.documento_tipo==='DNI' ? a.cuit : fmt(a.cuit),
-          company_type: a.datos.documento_tipo!=='DNI' && a.cuit.startsWith("3") ? "company" : "person",
           company_id: false,
           country_id: 10,
           state_id: p.state_id,
@@ -520,6 +522,7 @@ async function approve(a: any, b: any, actor: string) {
           user_id: p.opciones.comercial_id,
         },
       ]);
+      if (esEmpresa) await kw("res.partner", "write", [[pid], { is_company: true }]);
     }
     r.partner_id = pid;
     await save();

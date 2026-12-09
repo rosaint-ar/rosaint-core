@@ -521,7 +521,7 @@ async function partnerDe(p: any): Promise<number> {
   }
   const [vat] = fmtVat(c.tipo_doc, c.documento);
   return await exec("res.partner", "create", [{
-    name: c.nombre || "Consumidor Final", company_type: "person", customer_rank: 1,
+    name: c.nombre || "Consumidor Final", is_company: false, customer_rank: 1,   // la 19 reemplazó company_type
     vat: vat || false, l10n_latam_identification_type_id: ID_TYPE[c.tipo_doc] || 5,
     l10n_ar_afip_responsibility_type_id: 5, ...datos,
   }], {}) as number;

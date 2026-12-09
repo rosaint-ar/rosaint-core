@@ -8,7 +8,8 @@ const ODOO_LOGIN = Deno.env.get("ODOO_LOGIN")!;
 const ODOO_KEY = Deno.env.get("ODOO_KEY")!;
 const PROXY_SECRET = Deno.env.get("ML_PROXY_SECRET") || "";
 const CTX = { allowed_company_ids: [2] };
-const READ_METHODS = new Set(["search_read", "read", "search_count", "search", "fields_get", "read_group"]);
+// formatted_read_group = el read_group de Odoo 19 (ver odoo-19-renombres-api)
+const READ_METHODS = new Set(["search_read", "read", "search_count", "search", "fields_get", "read_group", "formatted_read_group"]);
 
 async function jsonrpc(service: string, method: string, args: unknown[]) {
   const res = await fetch(`${ODOO_URL}/jsonrpc`, {

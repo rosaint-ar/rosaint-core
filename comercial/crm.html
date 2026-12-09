@@ -1614,7 +1614,8 @@ const RUBROS = [
   { v: 53, l: 'Revendedor / Distribuidor' }, { v: 54, l: 'Profesional independiente' },
 ];
 const RUBRO_IDS = new Set(RUBROS.map(r => r.v));
-const PF = ['id','name','company_type','street','zip','city','state_id','phone','mobile','email','vat','l10n_ar_afip_responsibility_type_id','l10n_latam_identification_type_id','category_id'];
+// Odoo 19 eliminó `mobile` (todo en `phone`) y `company_type` (ahora `is_company`)
+const PF = ['id','name','is_company','street','zip','city','state_id','phone','email','vat','l10n_ar_afip_responsibility_type_id','l10n_latam_identification_type_id','category_id'];
 const REQ_FICHA = ['name','tel','email','street','zip','city','state','idtype','vat','fiscal'];
 let FICHA = {}, CATFISCAL = [], CATIDT = [], CATPROV = [], FEDIT = null;
 
@@ -1645,7 +1646,7 @@ function waNum(tel) { let d = digs(tel); if (d.length < 8) return ''; if (d.star
 
 function completar(c) {
   const has = {
-    name: !!c.name, tel: !!(c.phone || c.mobile), email: !!c.email, street: !!c.street, zip: !!c.zip, city: !!c.city,
+    name: !!c.name, tel: !!c.phone, email: !!c.email, street: !!c.street, zip: !!c.zip, city: !!c.city,
     state: !!(c.state_id && c.state_id[0]), idtype: !!(c.l10n_latam_identification_type_id && c.l10n_latam_identification_type_id[0]),
     vat: !!c.vat, fiscal: !!(c.l10n_ar_afip_responsibility_type_id && c.l10n_ar_afip_responsibility_type_id[0]),
   };
@@ -1691,7 +1692,7 @@ async function cargarFichas() {
   }
 }
 
-function nuevoContacto() { abrirDrawer({ id: null, company_type: 'person', category_id: [] }, null, true); }
+function nuevoContacto() { abrirDrawer({ id: null, is_company: false, category_id: [] }, null, true); }
 
 async function cargarCatalogosSiHacenFalta() {
   if (CATFISCAL.length && CATIDT.length && CATPROV.length) return;
@@ -1762,7 +1763,7 @@ function fOpt(cat, sel, ph) {
 function abrirDrawer(c, d, isNew) {
   FEDIT = { id: c.id, isNew };
   const comp = completar(c);
-  const tipo = c.company_type || 'person';
+  const tipo = c.is_company ? 'company' : 'person';
   let intel = '';
   if (!isNew && d) {
     const seg = SEG[d.segmento] || { label: d.segmento || '—' };
@@ -1812,7 +1813,7 @@ function abrirDrawer(c, d, isNew) {
         <div class="fld"><label id="ff_lbl_name">${tipo === 'company' ? 'Razón social' : 'Apellido y nombre'} ${comp.has.name || isNew ? '' : '<span class="miss">falta</span>'}</label>
           <input id="ff_name" value="${esc(c.name || '')}" placeholder="${tipo === 'company' ? 'Ej: Estética Bella S.R.L.' : 'Ej: Pérez, Juana'}"></div>
         <div class="fld"><label>Teléfono ${comp.has.tel || isNew ? '' : '<span class="miss">falta</span>'}</label>
-          <input id="ff_phone" value="${esc(c.phone || c.mobile || '')}" oninput="prevTelF()" placeholder="0341 155033943">
+          <input id="ff_phone" value="${esc(c.phone || '')}" oninput="prevTelF()" placeholder="0341 155033943">
           <div class="hint">Área sin 0, celular sin 15. Se guarda formateado.</div><div class="prev" id="ff_prev_phone"></div></div>
         <div class="fld"><label>Email ${comp.has.email || isNew ? '' : '<span class="miss">falta</span>'}</label><input id="ff_email" value="${esc(c.email || '')}" placeholder="nombre@dominio.com"></div>
         <div class="fld"><label>Dirección ${comp.has.street || isNew ? '' : '<span class="miss">falta</span>'}</label><input id="ff_street" value="${esc(c.street || '')}" placeholder="San Martín 1234"></div>
@@ -1845,11 +1846,11 @@ async function abrirNuevoWsp(tel, nombre) {
   mostrarDrawerCargando(nombre || telCorto(tel));
   try {
     await cargarCatalogosSiHacenFalta();
-    const cand = await orpc('res.partner', 'search_read', [['|', ['phone', 'ilike', ult8.slice(-4)], ['mobile', 'ilike', ult8.slice(-4)]]], { fields: PF, limit: 80 });
-    const ya = (cand || []).find(p => digs(p.phone || '').endsWith(ult8) || digs(p.mobile || '').endsWith(ult8));
+    const cand = await orpc('res.partner', 'search_read', [[['phone', 'ilike', ult8.slice(-4)]]], { fields: PF, limit: 80 });
+    const ya = (cand || []).find(p => digs(p.phone || '').endsWith(ult8));
     if (ya) { FICHA[ya.id] = ya; toastF('Ya está en Odoo como ' + ya.name); abrirDrawer(ya, POR_PID.get(ya.id) || null, false); return; }
   } catch (e) { console.warn('búsqueda en Odoo', e.message); }
-  abrirDrawer({ id: null, company_type: 'person', category_id: [], name: nombre, phone: fmtTel(tel), _prof: false, _wsp: tel }, null, true);
+  abrirDrawer({ id: null, is_company: false, category_id: [], name: nombre, phone: fmtTel(tel), _prof: false, _wsp: tel }, null, true);
 }
 async function confirmarVinculo(tel, estado) {
   const card = [...document.querySelectorAll('.tarea')].find(c => c.innerHTML.includes(tel));
@@ -1888,7 +1889,7 @@ async function guardarFicha() {
   const num = id => { const x = val(id); return x ? parseInt(x, 10) : false; };
   const idtype = num('ff_idtype');
   const vals = {
-    company_type: val('ff_type'), name: val('ff_name'),
+    is_company: val('ff_type') === 'company', name: val('ff_name'),
     phone: val('ff_phone') ? fmtTel(val('ff_phone')) : false, // el celular no se toca (antes se borraba al guardar)
     email: val('ff_email') || false, street: val('ff_street') ? oracion(val('ff_street')) : false,
     zip: val('ff_zip') || false, city: val('ff_city') ? oracion(val('ff_city')) : false,
@@ -1902,16 +1903,18 @@ async function guardarFicha() {
     const wasNew = FEDIT.isNew;
     // Todo contacto creado desde el módulo es Profesional (etiqueta id 1)
     const esProf = !document.getElementById('ff_prof') || document.getElementById('ff_prof').checked;
-    if (wasNew) { if (esProf) vals.category_id = [[4, 1]]; const created = await orpc('res.partner', 'create', [vals]); id = Array.isArray(created) ? created[0] : created; }
+    if (wasNew) { if (esProf) vals.category_id = [[4, 1]]; const created = await orpc('res.partner', 'create', [vals]); id = Array.isArray(created) ? created[0] : created;
+      // Odoo 19 dejo «es una compañía» de solo lectura: al crear lo ignora, hay que escribirlo aparte
+      if (vals.is_company) await orpc('res.partner', 'write', [[id], { is_company: true }]); }
     else { await orpc('res.partner', 'write', [[id], vals]); }
     const fresh = (await orpc('res.partner', 'read', [[id]], { fields: PF }))[0];
     FICHA[id] = fresh;
     const pct = completar(fresh).pct;
     const i = DATA.findIndex(x => x.partner_id === id);
-    if (i >= 0) { DATA[i].nombre = fresh.name; DATA[i].telefono = fresh.phone || fresh.mobile || null; DATA[i].telefono_wa = waNum(fresh.phone || fresh.mobile) || null; }
-    else if (wasNew) { DATA.push({ partner_id: id, nombre: fresh.name, segmento: 'nunca_compro', es_profesional: esProf, telefono: fresh.phone || fresh.mobile || null, telefono_wa: waNum(fresh.phone || fresh.mobile) || null, total_facturas: 0, dias_desde_ultima: null, total_gastado: 0 }); }
+    if (i >= 0) { DATA[i].nombre = fresh.name; DATA[i].telefono = fresh.phone || null; DATA[i].telefono_wa = waNum(fresh.phone) || null; }
+    else if (wasNew) { DATA.push({ partner_id: id, nombre: fresh.name, segmento: 'nunca_compro', es_profesional: esProf, telefono: fresh.phone || null, telefono_wa: waNum(fresh.phone) || null, total_facturas: 0, dias_desde_ultima: null, total_gastado: 0 }); }
     cerrarDrawer();
-    if (wasNew) { toastF('Contacto creado en Odoo', true); confetti(); try { await api('cliente_metricas?on_conflict=partner_id', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates' }, body: JSON.stringify({ partner_id: id, nombre: fresh.name, telefono: fresh.phone || fresh.mobile || null, telefono_wa: waNum(fresh.phone || fresh.mobile) || null, es_profesional: esProf, total_facturas: 0, facturas_rst: 0, facturas_vel: 0, total_gastado: 0, segmento: 'nunca_compro', verificado_at: new Date().toISOString() }) }); } catch (_) {} TELS.add(waNum(fresh.phone || fresh.mobile)); POR_PID.set(id, DATA.find(x => x.partner_id === id)); }
+    if (wasNew) { toastF('Contacto creado en Odoo', true); confetti(); try { await api('cliente_metricas?on_conflict=partner_id', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates' }, body: JSON.stringify({ partner_id: id, nombre: fresh.name, telefono: fresh.phone || null, telefono_wa: waNum(fresh.phone) || null, es_profesional: esProf, total_facturas: 0, facturas_rst: 0, facturas_vel: 0, total_gastado: 0, segmento: 'nunca_compro', verificado_at: new Date().toISOString() }) }); } catch (_) {} TELS.add(waNum(fresh.phone)); POR_PID.set(id, DATA.find(x => x.partner_id === id)); }
     else { toastF(pct >= 100 ? '🎉 ¡Ficha completa!' : 'Ficha guardada ✓', pct >= 100); if (pct >= 100) confetti(); }
     renderAll();
   } catch (e) { btn.disabled = false; btn.textContent = FEDIT && FEDIT.isNew ? 'Crear contacto' : 'Guardar ficha'; toastF('⚠ No se pudo guardar: ' + e.message); }

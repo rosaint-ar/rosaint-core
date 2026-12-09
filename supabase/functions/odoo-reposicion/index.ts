@@ -52,11 +52,126 @@ async function auth(): Promise<number> {
   return _uid;
 }
 
-async function call(model: string, method: string, args: unknown[], kwargs: Record<string, unknown> = {}) {
+// ── Odoo 19: read_group → formatted_read_group ──────────────────────────────────────
+// Cambia el orden de los argumentos, los agregados se piden "campo:sum", no acepta `lazy`
+// y los grupos por fecha vuelven como [iso, texto] y sin __range. `agrupar` habla con las
+// dos versiones y devuelve siempre el formato de la vieja. Ver odoo-19-renombres-api.
+let _serieOdoo: number | null = null;
+async function serieOdoo(): Promise<number> {
+  if (_serieOdoo === null) {
+    try {
+      let _od = String(Deno.env.get("ODOO_URL") ?? "");
+      while (_od.endsWith("/")) _od = _od.slice(0, -1);
+      const r = await fetch(_od + "/jsonrpc", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service: "common", method: "version", args: [] }, id: 1 }),
+      });
+      const j = await r.json();
+      const m = String(j?.result?.server_serie ?? "18").match(/\d+/);
+      _serieOdoo = m ? Number(m[0]) : 18;
+    } catch { _serieOdoo = 18; }
+  }
+  return _serieOdoo;
+}
+// deno-lint-ignore no-explicit-any
+type ExecOdoo = (model: string, method: string, args: unknown[], kw?: Record<string, unknown>) => Promise<any>;
+// deno-lint-ignore no-explicit-any
+async function agrupar(exec: ExecOdoo, model: string, dom: unknown[], campos: string[], groupby: string[], kw: Record<string, unknown> = {}): Promise<any[]> {
+  if (await serieOdoo() < 19) return await exec(model, "read_group", [dom, campos, groupby], { lazy: false, ...kw });
+  const agg = [...campos.map((c) => c.includes(":") ? c : c + ":sum"), "__count"];
+  // deno-lint-ignore no-explicit-any
+  const filas = await exec(model, "formatted_read_group", [dom, groupby, agg], kw) as Record<string, any>[];
+  return filas.map((f) => {
+    // deno-lint-ignore no-explicit-any
+    const o: Record<string, any> = { __count: f.__count ?? 0 };
+    for (const g of groupby) {
+      const v = f[g];
+      if (g.includes(":") && Array.isArray(v)) {
+        o[g] = v[1];                                    // el texto, igual que lo devolvía la 18
+        const campo = g.split(":")[0];
+        // deno-lint-ignore no-explicit-any
+        const conds = (((f.__extra_domain as unknown[]) || []).filter((x) => Array.isArray(x) && x[0] === campo)) as any[][];
+        o.__range = { ...(o.__range || {}), [g]: { from: conds.find((c) => c[1] === ">=")?.[2], to: conds.find((c) => c[1] === "<")?.[2] } };
+      } else o[g] = v;
+    }
+    for (const a of agg) if (a !== "__count") o[a.slice(0, a.lastIndexOf(":"))] = f[a];
+    return o;
+  });
+}
+
+// ── Odoo 19 renombró campos: puente transparente ────────────────────────────────────
+// Acá van SOLO renombres puros (mismo tipo y mismo significado). Al llamar traduce el
+// nombre viejo al nuevo, y en la respuesta vuelve a poner el viejo, así ninguna otra
+// línea del archivo cambia. Lo que no es un renombre puro (stock.valuation.layer,
+// account.account.deprecated, lot_producing_id, company_type…) se corrige a mano.
+// En Odoo 18 no hace absolutamente nada. Ver odoo-19-renombres-api.
+const ALIAS19: Record<string, Record<string, string>> = {
+  "mrp.bom": { product_uom_id: "uom_id" },
+  "mrp.bom.line": { product_uom_id: "uom_id" },
+  "mrp.production": { product_uom_id: "uom_id" },
+  "mrp.unbuild": { product_uom_id: "uom_id" },
+  "stock.move": { product_uom: "uom_id" },
+  "stock.move.line": { product_uom_id: "uom_id" },
+  "stock.quant": { product_uom_id: "uom_id" },
+  "stock.lot": { product_uom_id: "uom_id" },
+  "sale.order.line": { product_uom: "product_uom_id", tax_id: "tax_ids" },
+  "purchase.order.line": { product_uom: "uom_id", taxes_id: "tax_ids" },
+  "ir.attachment": { datas: "raw" },
+  "res.users": { groups_id: "group_ids" },
+};
+// deno-lint-ignore no-explicit-any
+async function exec19(crudo: ExecOdoo, model: string, method: string, args: unknown[], kw: Record<string, unknown> = {}): Promise<any> {
+  const al = (await serieOdoo()) >= 19 ? ALIAS19[model] : undefined;
+  if (!al) return await crudo(model, method, args, kw);
+  const nuevo = (f: string) => al[f] ?? f;
+  const viejoDe: Record<string, string> = {};
+  for (const [v, n] of Object.entries(al)) viejoDe[n] = v;
+  // deno-lint-ignore no-explicit-any
+  const trDom = (d: any) => Array.isArray(d)
+    ? d.map((x) => (Array.isArray(x) && typeof x[0] === "string") ? [nuevo(x[0]), x[1], x[2]] : x) : d;
+  // deno-lint-ignore no-explicit-any
+  const trVals = (o: any): any => {
+    if (Array.isArray(o)) return o.map(trVals);
+    if (!o || typeof o !== "object") return o;
+    // deno-lint-ignore no-explicit-any
+    const r: Record<string, any> = {};
+    for (const k of Object.keys(o)) r[nuevo(k)] = o[k];
+    return r;
+  };
+  let a = args;
+  if (method === "search_read" || method === "search" || method === "search_count") {
+    a = [trDom(args[0]), ...args.slice(1)];
+    if (Array.isArray(a[1])) a[1] = (a[1] as string[]).map(nuevo);
+  } else if (method === "read") {
+    a = Array.isArray(args[1]) ? [args[0], (args[1] as string[]).map(nuevo), ...args.slice(2)] : args;
+  } else if (method === "create") {
+    a = [trVals(args[0]), ...args.slice(1)];
+  } else if (method === "write") {
+    a = [args[0], trVals(args[1]), ...args.slice(2)];
+  }
+  const k = { ...kw };
+  if (Array.isArray(k.fields)) k.fields = (k.fields as string[]).map(nuevo);
+  if (typeof k.order === "string") k.order = (k.order as string).split(",").map((p) => {
+    const t = p.trim().split(/\s+/); return [nuevo(t[0]), ...t.slice(1)].join(" ");
+  }).join(", ");
+  const res = await crudo(model, method, a, k);
+  // deno-lint-ignore no-explicit-any
+  const volver = (r: any) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+    const o = { ...r };
+    for (const n of Object.keys(viejoDe)) if (n in o) o[viejoDe[n]] = o[n];
+    return o;
+  };
+  return Array.isArray(res) ? res.map(volver) : volver(res);
+}
+
+async function callRaw(model: string, method: string, args: unknown[], kwargs: Record<string, unknown> = {}) {
   const uid = await auth();
   const ctx = { ...CTX, ...((kwargs.context as Record<string, unknown>) || {}) };
   return await jsonrpc("object", "execute_kw", [ODOO_DB, uid, ODOO_KEY, model, method, args, { ...kwargs, context: ctx }]);
 }
+// Todo pasa por el puente de nombres de Odoo 19 (en la 18 no hace nada)
+const call: ExecOdoo = (model, method, args, kw = {}) => exec19(callRaw, model, method, args, kw);
 
 // Odoo devuelve el mes como "marzo 2026" (lang es_ES). Lo pasamos a 2026-03.
 const MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
@@ -103,8 +218,7 @@ async function relevar() {
 
   // --- 2. Consumo real: lo que las ordenes de fabricacion se comieron, por mes ---
   const domConsumo = [["state", "=", "done"], ["company_id", "=", COMPANY_ID], ["raw_material_production_id", "!=", false]];
-  const grupos = await call("stock.move", "read_group",
-    [domConsumo, ["product_qty"], ["product_id", "date:month"]], { lazy: false }) as Row[];
+  const grupos = await agrupar(call, "stock.move", domConsumo, ["product_qty"], ["product_id", "date:month"]) as Row[];
   const consumo: Record<number, Record<string, number>> = {};
   for (const g of grupos) {
     const pid = m2oId(g.product_id);
@@ -198,6 +312,56 @@ async function relevar() {
   return { datos, duracion_ms: Date.now() - t0 };
 }
 
+// En Odoo 19 no existe más stock.valuation.layer: el valor pasó a vivir en el propio
+// movimiento de stock, ya con el ajuste de precio de la factura y el coste en destino
+// adentro. Esta función rearma las capas con la forma que tenían en la 18 —una "madre"
+// con el valor de la recepción y una "hija" con el flete— para que el resto del cálculo
+// no cambie ni una línea. El valor de la recepción sin flete es el former_cost más bajo
+// de las líneas de ajuste: verificado contra la 18, coincide al centavo en los 101
+// movimientos con coste en destino (el flete coincide en 93; los otros 8 son centavos
+// de redondeo salvo dos donde la 18 tenía el flete sin registrar).
+// Ver odoo-19-renombres-api.
+const CAMPOS_CAPA = ["id", "product_id", "quantity", "value", "unit_cost", "create_date",
+  "stock_move_id", "stock_valuation_layer_id", "account_move_id", "description"];
+async function capasValoracion(pids: number[]): Promise<Row[]> {
+  if (await serieOdoo() < 19) {
+    return await call("stock.valuation.layer", "search_read",
+      [[["company_id", "=", COMPANY_ID], ["product_id", "in", pids]]], { fields: CAMPOS_CAPA }) as Row[];
+  }
+  const movs = await call("stock.move", "search_read",
+    [[["company_id", "=", COMPANY_ID], ["product_id", "in", pids], ["state", "=", "done"]]],
+    { fields: ["id", "product_id", "quantity", "value", "date", "reference", "account_move_id", "is_in"] }) as Row[];
+  const ajustes = movs.length
+    ? await call("stock.valuation.adjustment.lines", "search_read",
+        [[["move_id", "in", movs.map((m) => m.id as number)]]], { fields: ["move_id", "former_cost", "cost_id"] }) as Row[]
+    : [];
+  const sinFlete: Record<number, number> = {}, docFlete: Record<number, string> = {};
+  for (const a of ajustes) {
+    const k = m2oId(a.move_id); if (k == null) continue;
+    const f = Number(a.former_cost || 0);
+    if (sinFlete[k] === undefined || f < sinFlete[k]) sinFlete[k] = f;
+    docFlete[k] = m2oName(a.cost_id);
+  }
+  const capas: Row[] = [];
+  for (const m of movs) {
+    const id = m.id as number, signo = m.is_in ? 1 : -1;
+    const total = signo * Math.abs(Number(m.value || 0));
+    const cant = signo * Math.abs(Number(m.quantity || 0));
+    const base = sinFlete[id] !== undefined ? sinFlete[id] : total;   // valor sin el flete
+    const flete = Number((total - base).toFixed(2));
+    const ref = String(m.reference ?? "");
+    capas.push({ id, product_id: m.product_id, quantity: cant, value: base,
+      unit_cost: cant ? base / cant : 0, create_date: m.date, stock_move_id: [id, ref],
+      stock_valuation_layer_id: false, account_move_id: m.account_move_id, description: ref });
+    if (Math.abs(flete) >= 0.01) {
+      capas.push({ id: -id, product_id: m.product_id, quantity: 0, value: flete, unit_cost: 0,
+        create_date: m.date, stock_move_id: [id, ref], stock_valuation_layer_id: [id, ref],
+        account_move_id: false, description: docFlete[id] || "LC" });
+    }
+  }
+  return capas;
+}
+
 // --- Modo "costos" (SOLO LECTURA, no guarda nada) ---
 // Para auditar de dónde sale el costo de cada materia prima y envase:
 // unidades (stock / compra), capas de valuación de las recepciones (incluye el ajuste
@@ -209,17 +373,18 @@ async function relevarCostos(codigosExtra: string[] = []) {
     ? ["|", ["categ_id", "in", CATEGORIAS_COMPRA], ["default_code", "in", codigosExtra]]
     : [["categ_id", "in", CATEGORIAS_COMPRA]];
   const prods = await call("product.product", "search_read", [dom], {
-    fields: ["id", "default_code", "name", "categ_id", "uom_id", "uom_po_id", "standard_price", "qty_available", "active"],
+    fields: ["id", "default_code", "name", "categ_id", "uom_id", "standard_price", "qty_available", "active",
+      ...(await serieOdoo() < 19 ? ["uom_po_id"] : [])],   // en la 19 hay una sola unidad
     context: { active_test: false },
   }) as Row[];
   const pids = prods.map((p) => p.id as number);
 
   const uomIds = [...new Set(prods.flatMap((p) => [m2oId(p.uom_id), m2oId(p.uom_po_id)]).filter((x) => x != null))];
-  const uoms = await call("uom.uom", "read", [uomIds, ["name", "factor", "factor_inv", "category_id"]]) as Row[];
+  const uoms = await call("uom.uom", "read", [uomIds, await serieOdoo() < 19
+    ? ["name", "factor", "factor_inv", "category_id"]
+    : ["name", "factor", "relative_factor", "relative_uom_id"]]) as Row[];
 
-  const capas = await call("stock.valuation.layer", "search_read",
-    [[["company_id", "=", COMPANY_ID], ["product_id", "in", pids]]],
-    { fields: ["id", "product_id", "quantity", "value", "unit_cost", "create_date", "stock_move_id", "stock_valuation_layer_id", "account_move_id", "description"] }) as Row[];
+  const capas = await capasValoracion(pids);
 
   const moveIds = [...new Set(capas.map((c) => m2oId(c.stock_move_id)).filter((x) => x != null))] as number[];
   const moves: Row[] = [];

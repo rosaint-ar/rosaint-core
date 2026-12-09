@@ -54,7 +54,8 @@ async function call(model: string, method: string, args: unknown[], kwargs: Reco
   return await jsonrpc("object", "execute_kw", [ODOO_DB, uid, ODOO_KEY, model, method, args, { ...kwargs, context: ctx }]);
 }
 
-const CAMPOS_PARTNER = ["id", "name", "vat", "email", "phone", "mobile", "street", "street2", "city",
+// Odoo 19 eliminó `mobile`: el teléfono quedó todo en `phone` (ver odoo-19-renombres-api)
+const CAMPOS_PARTNER = ["id", "name", "vat", "email", "phone", "street", "street2", "city",
   "state_id", "comment", "active", "property_supplier_payment_term_id", "supplier_rank"];
 
 function direccionDe(p: Row): string | null {
@@ -104,7 +105,7 @@ async function modoSincronizar(sb: ReturnType<typeof createClient>) {
       odoo_nombre: nombre,
       cuit: txt(p.vat),
       email: txt(p.email),
-      telefono: txt(p.phone) ?? txt(p.mobile),
+      telefono: txt(p.phone),
       direccion: direccionDe(p),
       condicion_pago_id: m2oId(p.property_supplier_payment_term_id),
       condicion_pago: m2oName(p.property_supplier_payment_term_id),
@@ -195,6 +196,8 @@ async function modoCrear(sb: ReturnType<typeof createClient>, body: Record<strin
       street: txt(prov.direccion) ?? false,
       company_id: false,
     }]) as number;
+  // Odoo 19 dejó `is_company` de solo lectura: al crear lo ignora, hay que escribirlo aparte
+    await call("res.partner", "write", [[pid], { is_company: true }]);
   }
   await sb.from("proveedores").update({
     odoo_partner_id: pid, odoo_nombre: nombre,

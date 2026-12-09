@@ -35,10 +35,125 @@ async function jsonrpc(service: string, method: string, args: unknown[]): Promis
 }
 let _uid: number | null = null;
 async function auth(): Promise<number> { if (_uid) return _uid; _uid = await jsonrpc("common", "authenticate", [ODOO_DB, ODOO_LOGIN, ODOO_KEY, {}]); return _uid!; }
-async function call(model: string, method: string, args: unknown[], kwargs: Record<string, unknown> = {}): Promise<any> {
+// ── Odoo 19: read_group → formatted_read_group ──────────────────────────────────────
+// Cambia el orden de los argumentos, los agregados se piden "campo:sum", no acepta `lazy`
+// y los grupos por fecha vuelven como [iso, texto] y sin __range. `agrupar` habla con las
+// dos versiones y devuelve siempre el formato de la vieja. Ver odoo-19-renombres-api.
+let _serieOdoo: number | null = null;
+async function serieOdoo(): Promise<number> {
+  if (_serieOdoo === null) {
+    try {
+      let _od = String(Deno.env.get("ODOO_URL") ?? "");
+      while (_od.endsWith("/")) _od = _od.slice(0, -1);
+      const r = await fetch(_od + "/jsonrpc", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service: "common", method: "version", args: [] }, id: 1 }),
+      });
+      const j = await r.json();
+      const m = String(j?.result?.server_serie ?? "18").match(/\d+/);
+      _serieOdoo = m ? Number(m[0]) : 18;
+    } catch { _serieOdoo = 18; }
+  }
+  return _serieOdoo;
+}
+// deno-lint-ignore no-explicit-any
+type ExecOdoo = (model: string, method: string, args: unknown[], kw?: Record<string, unknown>) => Promise<any>;
+// deno-lint-ignore no-explicit-any
+async function agrupar(exec: ExecOdoo, model: string, dom: unknown[], campos: string[], groupby: string[], kw: Record<string, unknown> = {}): Promise<any[]> {
+  if (await serieOdoo() < 19) return await exec(model, "read_group", [dom, campos, groupby], { lazy: false, ...kw });
+  const agg = [...campos.map((c) => c.includes(":") ? c : c + ":sum"), "__count"];
+  // deno-lint-ignore no-explicit-any
+  const filas = await exec(model, "formatted_read_group", [dom, groupby, agg], kw) as Record<string, any>[];
+  return filas.map((f) => {
+    // deno-lint-ignore no-explicit-any
+    const o: Record<string, any> = { __count: f.__count ?? 0 };
+    for (const g of groupby) {
+      const v = f[g];
+      if (g.includes(":") && Array.isArray(v)) {
+        o[g] = v[1];                                    // el texto, igual que lo devolvía la 18
+        const campo = g.split(":")[0];
+        // deno-lint-ignore no-explicit-any
+        const conds = (((f.__extra_domain as unknown[]) || []).filter((x) => Array.isArray(x) && x[0] === campo)) as any[][];
+        o.__range = { ...(o.__range || {}), [g]: { from: conds.find((c) => c[1] === ">=")?.[2], to: conds.find((c) => c[1] === "<")?.[2] } };
+      } else o[g] = v;
+    }
+    for (const a of agg) if (a !== "__count") o[a.slice(0, a.lastIndexOf(":"))] = f[a];
+    return o;
+  });
+}
+
+// ── Odoo 19 renombró campos: puente transparente ────────────────────────────────────
+// Acá van SOLO renombres puros (mismo tipo y mismo significado). Al llamar traduce el
+// nombre viejo al nuevo, y en la respuesta vuelve a poner el viejo, así ninguna otra
+// línea del archivo cambia. Lo que no es un renombre puro (stock.valuation.layer,
+// account.account.deprecated, lot_producing_id, company_type…) se corrige a mano.
+// En Odoo 18 no hace absolutamente nada. Ver odoo-19-renombres-api.
+const ALIAS19: Record<string, Record<string, string>> = {
+  "mrp.bom": { product_uom_id: "uom_id" },
+  "mrp.bom.line": { product_uom_id: "uom_id" },
+  "mrp.production": { product_uom_id: "uom_id" },
+  "mrp.unbuild": { product_uom_id: "uom_id" },
+  "stock.move": { product_uom: "uom_id" },
+  "stock.move.line": { product_uom_id: "uom_id" },
+  "stock.quant": { product_uom_id: "uom_id" },
+  "stock.lot": { product_uom_id: "uom_id" },
+  "sale.order.line": { product_uom: "product_uom_id", tax_id: "tax_ids" },
+  "purchase.order.line": { product_uom: "uom_id", taxes_id: "tax_ids" },
+  "ir.attachment": { datas: "raw" },
+  "res.users": { groups_id: "group_ids" },
+};
+// deno-lint-ignore no-explicit-any
+async function exec19(crudo: ExecOdoo, model: string, method: string, args: unknown[], kw: Record<string, unknown> = {}): Promise<any> {
+  const al = (await serieOdoo()) >= 19 ? ALIAS19[model] : undefined;
+  if (!al) return await crudo(model, method, args, kw);
+  const nuevo = (f: string) => al[f] ?? f;
+  const viejoDe: Record<string, string> = {};
+  for (const [v, n] of Object.entries(al)) viejoDe[n] = v;
+  // deno-lint-ignore no-explicit-any
+  const trDom = (d: any) => Array.isArray(d)
+    ? d.map((x) => (Array.isArray(x) && typeof x[0] === "string") ? [nuevo(x[0]), x[1], x[2]] : x) : d;
+  // deno-lint-ignore no-explicit-any
+  const trVals = (o: any): any => {
+    if (Array.isArray(o)) return o.map(trVals);
+    if (!o || typeof o !== "object") return o;
+    // deno-lint-ignore no-explicit-any
+    const r: Record<string, any> = {};
+    for (const k of Object.keys(o)) r[nuevo(k)] = o[k];
+    return r;
+  };
+  let a = args;
+  if (method === "search_read" || method === "search" || method === "search_count") {
+    a = [trDom(args[0]), ...args.slice(1)];
+    if (Array.isArray(a[1])) a[1] = (a[1] as string[]).map(nuevo);
+  } else if (method === "read") {
+    a = Array.isArray(args[1]) ? [args[0], (args[1] as string[]).map(nuevo), ...args.slice(2)] : args;
+  } else if (method === "create") {
+    a = [trVals(args[0]), ...args.slice(1)];
+  } else if (method === "write") {
+    a = [args[0], trVals(args[1]), ...args.slice(2)];
+  }
+  const k = { ...kw };
+  if (Array.isArray(k.fields)) k.fields = (k.fields as string[]).map(nuevo);
+  if (typeof k.order === "string") k.order = (k.order as string).split(",").map((p) => {
+    const t = p.trim().split(/\s+/); return [nuevo(t[0]), ...t.slice(1)].join(" ");
+  }).join(", ");
+  const res = await crudo(model, method, a, k);
+  // deno-lint-ignore no-explicit-any
+  const volver = (r: any) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+    const o = { ...r };
+    for (const n of Object.keys(viejoDe)) if (n in o) o[viejoDe[n]] = o[n];
+    return o;
+  };
+  return Array.isArray(res) ? res.map(volver) : volver(res);
+}
+
+async function callRaw(model: string, method: string, args: unknown[], kwargs: Record<string, unknown> = {}): Promise<any> {
   const uid = await auth(); kwargs.context = { ...CTX, ...((kwargs.context as any) || {}) };
   return await jsonrpc("object", "execute_kw", [ODOO_DB, uid, ODOO_KEY, model, method, args, kwargs]);
 }
+// Todo pasa por el puente de nombres de Odoo 19 (en la 18 no hace nada)
+const call: ExecOdoo = (model, method, args, kw = {}) => exec19(callRaw, model, method, args, kw);
 // Alinea Precio de Venta (= L1) y las reglas fijas de Lista 1 Público y Lista 2 Profesionales de Odoo con Core,
 // para los códigos pedidos. Usado por { prolijar } y por { alinear_precios: [códigos] } (ensayo por defecto).
 async function alinearPrecios(codes: string[], dry: boolean, acciones: any[]) {
@@ -249,7 +364,7 @@ _servirConGuardia(async (req: Request) => {
     // ---- Modo mo_detalle (solo lectura): { mo_detalle: ["WH/MO/02428", ...] } → órdenes de fabricación con quién/cuándo y sus renglones ----
     if (Array.isArray(body.mo_detalle)) {
       const mos = await call("mrp.production", "search_read", [[["name", "in", body.mo_detalle.map(String)]],
-        ["name", "state", "product_id", "product_qty", "qty_produced", "bom_id", "origin", "date_start", "date_finished", "create_date", "create_uid", "write_date", "write_uid", "user_id", "lot_producing_id", "move_raw_ids", "move_finished_ids"]]);
+        ["name", "state", "product_id", "product_qty", "qty_produced", "bom_id", "origin", "date_start", "date_finished", "create_date", "create_uid", "write_date", "write_uid", "user_id", ...(await serieOdoo() < 19 ? ["lot_producing_id"] : ["lot_producing_ids"]), "move_raw_ids", "move_finished_ids"]]);
       for (const m of mos) {
         m.raw = await call("stock.move", "read", [m.move_raw_ids, ["product_id", "product_uom_qty", "quantity", "state", "date"]]);
         m.fin = await call("stock.move", "read", [m.move_finished_ids, ["product_id", "product_uom_qty", "quantity", "state", "date"]]);
@@ -940,7 +1055,7 @@ _servirConGuardia(async (req: Request) => {
         ["name", "ttype", "related", "compute", "depends", "store", "readonly"]], { context: ctx });
       const defaults = await call("ir.default", "search_read", [[["field_id.model", "=", modelo]], ["field_id", "json_value", "condition", "user_id", "company_id"]], { context: ctx });
       const vistas = await call("ir.ui.view", "search_read", [[["model", "=", modelo], "|", ["arch_db", "ilike", "source_id"], ["arch_db", "ilike", "x_studio_origen"]], ["id", "name", "inherit_id", "active", ...(body.arch ? ["arch_db"] : [])]], { context: ctx });
-      const filtros = await call("ir.filters", "search_read", [[["model_id", "=", modelo], "|", ["domain", "ilike", "source"], ["context", "ilike", "source"]], ["name", "domain", "context", "user_id"]], { context: ctx });
+      const filtros = await call("ir.filters", "search_read", [[["model_id", "=", modelo], "|", ["domain", "ilike", "source"], ["context", "ilike", "source"]], ["name", "domain", "context", await serieOdoo() < 19 ? "user_id" : "user_ids"]], { context: ctx });
       const crons = await call("ir.cron", "search_read", [[["cron_name", "ilike", "marketing"]], ["cron_name", "active", "interval_number", "interval_type", "nextcall", "lastcall"]], { context: ctx });
       const accionesVentana = await call("ir.actions.act_window", "search_read", [[["res_model", "=", modelo], ["context", "ilike", "source"]], ["id", "name", "context", "domain"]], { context: ctx });
       let historial: any[] = [];
@@ -958,11 +1073,14 @@ _servirConGuardia(async (req: Request) => {
 
     if (body.conta_relevar) {
       const q = body.conta_relevar; const ctx = { lang: "es_ES", active_test: false }; const out: any = {};
-      const cf = ["id", "code", "name", "account_type", "deprecated", "reconcile"];
+      // la 19 reemplazó `deprecated` por `active`, que significa lo contrario
+      const v19 = await serieOdoo() >= 19;
+      const cf = ["id", "code", "name", "account_type", v19 ? "active" : "deprecated", "reconcile"];
       if (q.cuentas_prefijos || q.cuentas_texto) {
         const dom: any[] = [["company_ids", "in", [2]]];
         const todas = await call("account.account", "search_read", [dom, cf], { context: ctx, order: "code" });
         const pre = (q.cuentas_prefijos || []) as string[]; const tx = q.cuentas_texto ? new RegExp(String(q.cuentas_texto), "i") : null;
+        if (v19) for (const c of todas) c.deprecated = c.active === false;   // para que se lea igual que antes
         out.cuentas = todas.filter((c: any) => pre.some((p) => String(c.code || "").startsWith(p)) || (tx && tx.test(c.name || "")));
       }
       if (q.diarios) out.diarios = await call("account.journal", "search_read", [[["company_id", "=", 2], ["type", "in", ["bank", "cash", "purchase", "general"]]], ["id", "name", "code", "type", "default_account_id"]], { context: ctx });
@@ -996,7 +1114,7 @@ _servirConGuardia(async (req: Request) => {
         for (const code of q.saldo_cuentas) {
           const [ac] = await call("account.account", "search_read", [[["code", "=", String(code)], ["company_ids", "in", [2]]], ["id", "code", "name", "account_type"]], { context: ctx });
           if (!ac) { out.saldos.push({ code, error: "no existe" }); continue; }
-          const g = await call("account.move.line", "read_group", [[["account_id", "=", ac.id], ["parent_state", "=", "posted"], ...(q.hasta ? [["date", "<=", q.hasta]] : [])], ["debit:sum", "credit:sum", "balance:sum"], []], { context: ctx });
+          const g = await agrupar(call, "account.move.line", [["account_id", "=", ac.id], ["parent_state", "=", "posted"], ...(q.hasta ? [["date", "<=", q.hasta]] : [])], ["debit:sum", "credit:sum", "balance:sum"], [], { context: ctx });
           out.saldos.push({ ...ac, debe: g[0]?.debit ?? 0, haber: g[0]?.credit ?? 0, saldo: g[0]?.balance ?? 0 });
         }
       }
@@ -1053,7 +1171,8 @@ _servirConGuardia(async (req: Request) => {
         const pid = [v.id], tid = [v.product_tmpl_id[0]];
         relacionados[v.default_code] = {
           reposicion: await cuenta("stock.warehouse.orderpoint", "product_id", pid), proveedores: await cuenta("product.supplierinfo", "product_tmpl_id", tid),
-          empaques: await cuenta("product.packaging", "product_id", pid), listas_materiales: await cuenta("mrp.bom", "product_tmpl_id", tid),
+          empaques: await serieOdoo() < 19 ? await cuenta("product.packaging", "product_id", pid) : null,   // la 19 los pasó a unidades de medida
+          listas_materiales: await cuenta("mrp.bom", "product_tmpl_id", tid),
           en_listas_de_otros: await cuenta("mrp.bom.line", "product_id", pid), reglas_tarifa: await cuenta("product.pricelist.item", "product_tmpl_id", tid),
           promos: await cuenta("loyalty.reward", "discount_product_ids", pid), ventas: await cuenta("sale.order.line", "product_id", pid),
         };
@@ -1217,7 +1336,9 @@ _servirConGuardia(async (req: Request) => {
     // ---- Modo categorias (solo lectura): configuración contable de las categorías de producto ----
     if (body.categorias) {
       const campos = ["id", "complete_name", "property_valuation", "property_cost_method", "property_account_expense_categ_id", "property_account_income_categ_id",
-        "property_stock_valuation_account_id", "property_stock_account_input_categ_id", "property_stock_account_output_categ_id", "property_stock_account_production_cost_id"];
+        "property_stock_valuation_account_id", "property_stock_account_production_cost_id",
+        // la 19 eliminó las cuentas puente de entrada y salida de la categoría
+        ...(await serieOdoo() < 19 ? ["property_stock_account_input_categ_id", "property_stock_account_output_categ_id"] : [])];
       let cats: any[];
       try { cats = await call("product.category", "search_read", [[], campos]); }
       catch { cats = await call("product.category", "search_read", [[], campos.filter((c) => c !== "property_stock_account_production_cost_id")]); }
@@ -1292,6 +1413,8 @@ _servirConGuardia(async (req: Request) => {
     // Usa el asistente nativo de revaluación (contrapartida 923 Stock intermedio (entrada), diario 40),
     // igual que la jojoba el 18-09. En ensayo crea el asistente, lee el resultado y NO lo valida.
     if (body.revaluar_costo && typeof body.revaluar_costo === "object") {
+      if (await serieOdoo() >= 19) return new Response(JSON.stringify({ ok: false,
+        error: "Odoo 19 eliminó el asistente de revaluación (stock.valuation.layer.revaluation) y el valor por producto (value_svl). La revaluación manual ahora se hace desde Inventario › Informes › Valoración de stock. Avisame y lo hacemos juntos." }, null, 2), { headers: cors, status: 400 });
       const dry = body.dry_run !== false; const out: any[] = [];
       for (const [cod, valor] of Object.entries(body.revaluar_costo)) {
         const [v] = await call("product.product", "search_read", [[["default_code", "=", cod]], ["id", "name", "qty_available", "value_svl", "standard_price", "categ_id"]]);

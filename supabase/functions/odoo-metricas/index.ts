@@ -1,6 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { finanzas } from "./finanzas.ts";
 import { portal } from "./portal.ts";
+import { agrupar } from "./compat19.ts";   // puente Odoo 18 ↔ 19
 
 // ====== odoo-metricas — tablero de Métricas del Core (solo lectura) ======
 // Todo sale de Odoo, empresa VELAZQUEZ (company 2), desde marzo 2026 (mes 1).
@@ -146,7 +147,7 @@ _servirConGuardia(async (req: Request) => {
     for (const p of partners) provDe[p.id as number] = m2oName(p.state_id).replace(/\s*\(AR\)\s*$/, "") || "(Sin provincia)";
 
     // primera compra de cada cliente en VELAZQUEZ (para contar clientes nuevos)
-    const primeras = await ex("account.move", "read_group", [[["company_id", "=", C], ["state", "=", "posted"], ["move_type", "=", "out_invoice"]], ["invoice_date:min"], ["commercial_partner_id"]], { lazy: false });
+    const primeras = await agrupar(ex, "account.move", [["company_id", "=", C], ["state", "=", "posted"], ["move_type", "=", "out_invoice"]], ["invoice_date:min"], ["commercial_partner_id"]);
     const primeraDe: Record<number, string> = {};
     for (const g of primeras) { const id = m2oId(g.commercial_partner_id); if (id) primeraDe[id] = String(g.invoice_date || ""); }
 
@@ -237,7 +238,7 @@ _servirConGuardia(async (req: Request) => {
     const pedIds = pedidos.map(p => p.id as number);
     const factPed: Record<number, number> = {};
     if (pedIds.length) {
-      const g = await ex("sale.order.line", "read_group", [[["order_id", "in", pedIds]], ["untaxed_amount_invoiced:sum"], ["order_id"]], { lazy: false });
+      const g = await agrupar(ex, "sale.order.line", [["order_id", "in", pedIds]], ["untaxed_amount_invoiced:sum"], ["order_id"]);
       for (const r of g) { const id = m2oId(r.order_id); if (id) factPed[id] = (r.untaxed_amount_invoiced as number) || 0; }
     }
     const mesAR = (dt: string) => new Date(new Date(dt.replace(" ", "T") + "Z").getTime() - 3 * 3600 * 1000).toISOString().slice(0, 7);

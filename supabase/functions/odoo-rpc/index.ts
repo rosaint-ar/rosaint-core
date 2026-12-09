@@ -58,8 +58,9 @@ const ALLOW: Record<string, string[]> = {
   "res.partner.category": ["search_read"],
   "l10n_ar.afip.responsibility.type": ["search_read"],
   "l10n_latam.identification.type": ["search_read"],
-  "sale.order": ["search_read", "read_group", "read"],
-  "sale.order.line": ["read_group", "search_read"],
+  // formatted_read_group = el read_group de Odoo 19 (ver odoo-19-renombres-api)
+  "sale.order": ["search_read", "read_group", "formatted_read_group", "read"],
+  "sale.order.line": ["read_group", "formatted_read_group", "search_read"],
 };
 
 Deno.serve(async (req: Request) => {

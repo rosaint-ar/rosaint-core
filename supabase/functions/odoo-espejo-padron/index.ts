@@ -90,8 +90,9 @@ _servirConGuardia(async(req)=>{
     if(nuevos.length){
       for(let i=0;i<nuevos.length;i+=50){
         const sub=nuevos.slice(i,i+50);
-        const datos=await execKw(uid,"res.partner","read",[sub],{fields:["name","vat","email","phone","mobile"],context:CTX_BOTH});
-        const filas=(datos||[]).map(d=>({partner_id:d.id,nombre:d.name||('Contacto '+d.id),vat:d.vat||null,email:d.email||null,telefono:d.mobile||d.phone||null,es_profesional:true,total_facturas:0,facturas_rst:0,facturas_vel:0,total_gastado:0,segmento:'nunca_compro',verificado_at:new Date().toISOString()}));
+        // Odoo 19 eliminó `mobile`: el teléfono quedó todo en `phone` (ver odoo-19-renombres-api)
+        const datos=await execKw(uid,"res.partner","read",[sub],{fields:["name","vat","email","phone"],context:CTX_BOTH});
+        const filas=(datos||[]).map(d=>({partner_id:d.id,nombre:d.name||('Contacto '+d.id),vat:d.vat||null,email:d.email||null,telefono:d.phone||null,es_profesional:true,total_facturas:0,facturas_rst:0,facturas_vel:0,total_gastado:0,segmento:'nunca_compro',verificado_at:new Date().toISOString()}));
         // ignoreDuplicates: un alta NUNCA pisa las métricas de un cliente que ya existe
         if(filas.length){const {error}=await db.from("cliente_metricas").upsert(filas,{onConflict:"partner_id",ignoreDuplicates:true});if(!error)nuevosOk+=filas.length;}
         // tambien agregarlos a odoo_crm_contacto para que el sync de detalle los recorra

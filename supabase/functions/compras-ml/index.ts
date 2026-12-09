@@ -420,6 +420,8 @@ async function cargar(sb: any, body: Rec) {
     partner = await ex("res.partner", "create", [{ name: nombreProlijo(d.p, body.marca), vat: cuitFmt(cuit), is_company: true, country_id: COUNTRY_AR,
       street: d.street || false, city: d.city || false, zip: d.zip || false, state_id: d.state_id || false,
       l10n_latam_identification_type_id: ID_CUIT, l10n_ar_afip_responsibility_type_id: d.p.iva === "MONO" ? 6 : d.p.iva === "EXENTO" ? 4 : doc.letra === "C" ? 6 : 1, supplier_rank: 1 }]) as number;
+  // Odoo 19 dejó `is_company` de solo lectura: al crear lo ignora, hay que escribirlo aparte
+    await ex("res.partner", "write", [[partner], { is_company: true }]);
   }
   const id: number = retomar ?? await ex("account.move", "create", [{ move_type: doc.nc ? "in_refund" : "in_invoice", partner_id: partner, journal_id: J_COMPRAS,
     l10n_latam_document_type_id: doc.id, l10n_latam_document_number: numero, invoice_date: c.fecha, date: c.fecha, company_id: C,

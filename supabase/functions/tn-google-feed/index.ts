@@ -132,6 +132,53 @@ async function tnProductos(store: number): Promise<Rec[]> {
   return out;
 }
 
+// ── Odoo 19: read_group → formatted_read_group ──────────────────────────────────────
+// Cambia el orden de los argumentos, los agregados se piden "campo:sum", no acepta `lazy`
+// y los grupos por fecha vuelven como [iso, texto] y sin __range. `agrupar` habla con las
+// dos versiones y devuelve siempre el formato de la vieja. Ver odoo-19-renombres-api.
+let _serieOdoo: number | null = null;
+async function serieOdoo(): Promise<number> {
+  if (_serieOdoo === null) {
+    try {
+      let _od = String(Deno.env.get("ODOO_URL") ?? "");
+      while (_od.endsWith("/")) _od = _od.slice(0, -1);
+      const r = await fetch(_od + "/jsonrpc", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service: "common", method: "version", args: [] }, id: 1 }),
+      });
+      const j = await r.json();
+      const m = String(j?.result?.server_serie ?? "18").match(/\d+/);
+      _serieOdoo = m ? Number(m[0]) : 18;
+    } catch { _serieOdoo = 18; }
+  }
+  return _serieOdoo;
+}
+// deno-lint-ignore no-explicit-any
+type ExecOdoo = (model: string, method: string, args: unknown[], kw?: Record<string, unknown>) => Promise<any>;
+// deno-lint-ignore no-explicit-any
+async function agrupar(exec: ExecOdoo, model: string, dom: unknown[], campos: string[], groupby: string[], kw: Record<string, unknown> = {}): Promise<any[]> {
+  if (await serieOdoo() < 19) return await exec(model, "read_group", [dom, campos, groupby], { lazy: false, ...kw });
+  const agg = [...campos.map((c) => c.includes(":") ? c : c + ":sum"), "__count"];
+  // deno-lint-ignore no-explicit-any
+  const filas = await exec(model, "formatted_read_group", [dom, groupby, agg], kw) as Record<string, any>[];
+  return filas.map((f) => {
+    // deno-lint-ignore no-explicit-any
+    const o: Record<string, any> = { __count: f.__count ?? 0 };
+    for (const g of groupby) {
+      const v = f[g];
+      if (g.includes(":") && Array.isArray(v)) {
+        o[g] = v[1];                                    // el texto, igual que lo devolvía la 18
+        const campo = g.split(":")[0];
+        // deno-lint-ignore no-explicit-any
+        const conds = (((f.__extra_domain as unknown[]) || []).filter((x) => Array.isArray(x) && x[0] === campo)) as any[][];
+        o.__range = { ...(o.__range || {}), [g]: { from: conds.find((c) => c[1] === ">=")?.[2], to: conds.find((c) => c[1] === "<")?.[2] } };
+      } else o[g] = v;
+    }
+    for (const a of agg) if (a !== "__count") o[a.slice(0, a.lastIndexOf(":"))] = f[a];
+    return o;
+  });
+}
+
 async function odoo(model: string, method: string, args: unknown[], kwargs: Rec): Promise<any> {
   if (!ODOO_URL) throw new Error("Odoo sin configurar");
   const call = async (service: string, m: string, a: unknown[]) => {
@@ -200,9 +247,8 @@ async function armar() {
     const prods = await odoo("product.product", "search_read", [[["default_code", "in", skus]]], { fields: ["default_code", "barcode"] });
     for (const p of prods) if (p.default_code && p.barcode) barrasOdoo.set(String(p.default_code), String(p.barcode).trim());
     const desde = new Date(Date.now() - 90 * 864e5).toISOString().slice(0, 10) + " 00:00:00";
-    const grupos = await odoo("sale.order.line", "read_group",
-      [[["state", "in", ["sale", "done"]], ["order_id.date_order", ">=", desde], ["company_id", "=", 2]], ["product_uom_qty:sum"], ["product_id"]],
-      { lazy: false });
+    const grupos = await agrupar(odoo, "sale.order.line",
+      [["state", "in", ["sale", "done"]], ["order_id.date_order", ">=", desde], ["company_id", "=", 2]], ["product_uom_qty:sum"], ["product_id"]);
     for (const g of grupos) {
       const cod = String(g.product_id?.[1] || "").match(/^\[([^\]]+)\]/)?.[1];
       if (cod) ventas.set(cod, (ventas.get(cod) || 0) + Number(g.product_uom_qty || 0));

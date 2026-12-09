@@ -22,6 +22,53 @@ function parseValueBody(c){const save=c.i;const t=c.nextTag();if(!t)return "";if
 function parseResponse(xml){if(/<fault>/i.test(xml)){const c=new Cur(xml);seekOpen(c,"value");throw new Error("Odoo fault: "+JSON.stringify(parseValueBody(c)));}const c=new Cur(xml);seekOpen(c,"value");return parseValueBody(c);}
 async function rpc(endpoint,method,params){const r=await fetch(`${ODOO_URL}${endpoint}`,{method:"POST",headers:{"Content-Type":"text/xml"},body:buildRequest(method,params)});return parseResponse(await r.text());}
 async function authO(){const uid=await rpc("/xmlrpc/2/common","authenticate",[ODOO_DB,ODOO_LOGIN,ODOO_KEY,{}]);if(!uid)throw new Error("Auth fallida");return uid;}
+// ── Odoo 19: read_group → formatted_read_group ──────────────────────────────────────
+// Cambia el orden de los argumentos, los agregados se piden "campo:sum", no acepta `lazy`
+// y los grupos por fecha vuelven como [iso, texto] y sin __range. `agrupar` habla con las
+// dos versiones y devuelve siempre el formato de la vieja. Ver odoo-19-renombres-api.
+let _serieOdoo: number | null = null;
+async function serieOdoo(): Promise<number> {
+  if (_serieOdoo === null) {
+    try {
+      let _od = String(Deno.env.get("ODOO_URL") ?? "");
+      while (_od.endsWith("/")) _od = _od.slice(0, -1);
+      const r = await fetch(_od + "/jsonrpc", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service: "common", method: "version", args: [] }, id: 1 }),
+      });
+      const j = await r.json();
+      const m = String(j?.result?.server_serie ?? "18").match(/\d+/);
+      _serieOdoo = m ? Number(m[0]) : 18;
+    } catch { _serieOdoo = 18; }
+  }
+  return _serieOdoo;
+}
+// deno-lint-ignore no-explicit-any
+type ExecOdoo = (model: string, method: string, args: unknown[], kw?: Record<string, unknown>) => Promise<any>;
+// deno-lint-ignore no-explicit-any
+async function agrupar(exec: ExecOdoo, model: string, dom: unknown[], campos: string[], groupby: string[], kw: Record<string, unknown> = {}): Promise<any[]> {
+  if (await serieOdoo() < 19) return await exec(model, "read_group", [dom, campos, groupby], { lazy: false, ...kw });
+  const agg = [...campos.map((c) => c.includes(":") ? c : c + ":sum"), "__count"];
+  // deno-lint-ignore no-explicit-any
+  const filas = await exec(model, "formatted_read_group", [dom, groupby, agg], kw) as Record<string, any>[];
+  return filas.map((f) => {
+    // deno-lint-ignore no-explicit-any
+    const o: Record<string, any> = { __count: f.__count ?? 0 };
+    for (const g of groupby) {
+      const v = f[g];
+      if (g.includes(":") && Array.isArray(v)) {
+        o[g] = v[1];                                    // el texto, igual que lo devolvía la 18
+        const campo = g.split(":")[0];
+        // deno-lint-ignore no-explicit-any
+        const conds = (((f.__extra_domain as unknown[]) || []).filter((x) => Array.isArray(x) && x[0] === campo)) as any[][];
+        o.__range = { ...(o.__range || {}), [g]: { from: conds.find((c) => c[1] === ">=")?.[2], to: conds.find((c) => c[1] === "<")?.[2] } };
+      } else o[g] = v;
+    }
+    for (const a of agg) if (a !== "__count") o[a.slice(0, a.lastIndexOf(":"))] = f[a];
+    return o;
+  });
+}
+
 async function execKw(uid,model,method,args,kwargs={}){return await rpc("/xmlrpc/2/object","execute_kw",[ODOO_DB,uid,ODOO_KEY,model,method,args,kwargs]);}
 function pidf(v){return Array.isArray(v)?v[0]:null;}function pname(v){return Array.isArray(v)?v[1]:null;}
 function esDescuento(n){if(!n)return false;const x=n.toLowerCase();return x.includes("desc.")||x.includes("descuento")||x.includes("bonif");}
@@ -41,8 +88,9 @@ async function presupuestoAbierto(uid,pid){
 
 async function recalcCliente(db,uid,pid,nombre,rst,prev){
   // Contacto de RST (company 1): Odoo no deja leerlo. Se conserva el teléfono guardado.
-  let cont=null;try{cont=await execKw(uid,"res.partner","read",[[pid]],{fields:["name","phone","mobile"],context:CTX_BOTH});}catch(_){cont=null;}
-  const tel=cont?(cont[0]?.mobile||cont[0]?.phone||null):undefined; const nom=nombre||cont?.[0]?.name||('Contacto '+pid);
+  // Odoo 19 eliminó `mobile`: el teléfono quedó todo en `phone` (ver odoo-19-renombres-api)
+  let cont=null;try{cont=await execKw(uid,"res.partner","read",[[pid]],{fields:["name","phone"],context:CTX_BOTH});}catch(_){cont=null;}
+  const tel=cont?(cont[0]?.phone||null):undefined; const nom=nombre||cont?.[0]?.name||('Contacto '+pid);
   // PEDIDOS CONFIRMADOS del cliente
   const ords=await execKw(uid,"sale.order","search_read",[[["state","in",ESTADOS],["partner_id","=",pid]]],{fields:["name","date_order","company_id","amount_untaxed","source_id"],order:"date_order asc",context:CTX_BOTH});
   let fR=0,fV=0,total=0;const fechas=[];let ultId=null,ultName=null,ultFecha=null;
@@ -58,7 +106,7 @@ async function recalcCliente(db,uid,pid,nombre,rst,prev){
   // PRODUCTOS desde lineas de pedido confirmado
   if(nF>0){
     const dom=[["order_id.state","in",ESTADOS],["order_partner_id","=",pid],["product_id","!=",false]];
-    const grupos=await execKw(uid,"sale.order.line","read_group",[dom,["product_uom_qty:sum","price_subtotal:sum"],["product_id"]],{lazy:false,context:CTX_BOTH});
+    const grupos=await agrupar((m,me,a,k)=>execKw(uid,m,me,a,k),"sale.order.line",dom,["product_uom_qty:sum","price_subtotal:sum"],["product_id"],{context:CTX_BOTH});
     const filas=[];const ids=[];
     for(const g of grupos){const pp=pidf(g.product_id);const pn=pname(g.product_id);if(!pp||esDescuento(pn))continue;ids.push(pp);filas.push({partner_id:pid,product_id:pp,product_name:pn,veces_comprado:g.__count||0,cantidad_total:g.product_uom_qty||0,monto_total:g.price_subtotal||0,ultima_compra:null,es_servicio:/^(\[[^\]]*\]\s*)?(env[ií]o|cup[oó]n|retiro|recargo|flete)/i.test(pn||"")});}
     if(filas.length){await db.from("cliente_producto").upsert(filas,{onConflict:"partner_id,product_id"});await db.from("cliente_producto").delete().eq("partner_id",pid).not("product_id","in",`(${ids.join(",")})`);}

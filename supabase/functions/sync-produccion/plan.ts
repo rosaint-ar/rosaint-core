@@ -36,9 +36,124 @@ async function uid(): Promise<number> {
   if (!u || typeof u !== "number") throw new Error("Auth Odoo fallida");
   return (_uid = u);
 }
-async function ex(model: string, method: string, args: unknown[], kw: Row = {}): Promise<any> {
+// ── Odoo 19: read_group → formatted_read_group ──────────────────────────────────────
+// Cambia el orden de los argumentos, los agregados se piden "campo:sum", no acepta `lazy`
+// y los grupos por fecha vuelven como [iso, texto] y sin __range. `agrupar` habla con las
+// dos versiones y devuelve siempre el formato de la vieja. Ver odoo-19-renombres-api.
+let _serieOdoo: number | null = null;
+async function serieOdoo(): Promise<number> {
+  if (_serieOdoo === null) {
+    try {
+      let _od = String(Deno.env.get("ODOO_URL") ?? "");
+      while (_od.endsWith("/")) _od = _od.slice(0, -1);
+      const r = await fetch(_od + "/jsonrpc", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service: "common", method: "version", args: [] }, id: 1 }),
+      });
+      const j = await r.json();
+      const m = String(j?.result?.server_serie ?? "18").match(/\d+/);
+      _serieOdoo = m ? Number(m[0]) : 18;
+    } catch { _serieOdoo = 18; }
+  }
+  return _serieOdoo;
+}
+// deno-lint-ignore no-explicit-any
+type ExecOdoo = (model: string, method: string, args: unknown[], kw?: Record<string, unknown>) => Promise<any>;
+// deno-lint-ignore no-explicit-any
+async function agrupar(exec: ExecOdoo, model: string, dom: unknown[], campos: string[], groupby: string[], kw: Record<string, unknown> = {}): Promise<any[]> {
+  if (await serieOdoo() < 19) return await exec(model, "read_group", [dom, campos, groupby], { lazy: false, ...kw });
+  const agg = [...campos.map((c) => c.includes(":") ? c : c + ":sum"), "__count"];
+  // deno-lint-ignore no-explicit-any
+  const filas = await exec(model, "formatted_read_group", [dom, groupby, agg], kw) as Record<string, any>[];
+  return filas.map((f) => {
+    // deno-lint-ignore no-explicit-any
+    const o: Record<string, any> = { __count: f.__count ?? 0 };
+    for (const g of groupby) {
+      const v = f[g];
+      if (g.includes(":") && Array.isArray(v)) {
+        o[g] = v[1];                                    // el texto, igual que lo devolvía la 18
+        const campo = g.split(":")[0];
+        // deno-lint-ignore no-explicit-any
+        const conds = (((f.__extra_domain as unknown[]) || []).filter((x) => Array.isArray(x) && x[0] === campo)) as any[][];
+        o.__range = { ...(o.__range || {}), [g]: { from: conds.find((c) => c[1] === ">=")?.[2], to: conds.find((c) => c[1] === "<")?.[2] } };
+      } else o[g] = v;
+    }
+    for (const a of agg) if (a !== "__count") o[a.slice(0, a.lastIndexOf(":"))] = f[a];
+    return o;
+  });
+}
+
+// ── Odoo 19 renombró campos: puente transparente ────────────────────────────────────
+// Acá van SOLO renombres puros (mismo tipo y mismo significado). Al llamar traduce el
+// nombre viejo al nuevo, y en la respuesta vuelve a poner el viejo, así ninguna otra
+// línea del archivo cambia. Lo que no es un renombre puro (stock.valuation.layer,
+// account.account.deprecated, lot_producing_id, company_type…) se corrige a mano.
+// En Odoo 18 no hace absolutamente nada. Ver odoo-19-renombres-api.
+const ALIAS19: Record<string, Record<string, string>> = {
+  "mrp.bom": { product_uom_id: "uom_id" },
+  "mrp.bom.line": { product_uom_id: "uom_id" },
+  "mrp.production": { product_uom_id: "uom_id" },
+  "mrp.unbuild": { product_uom_id: "uom_id" },
+  "stock.move": { product_uom: "uom_id" },
+  "stock.move.line": { product_uom_id: "uom_id" },
+  "stock.quant": { product_uom_id: "uom_id" },
+  "stock.lot": { product_uom_id: "uom_id" },
+  "sale.order.line": { product_uom: "product_uom_id", tax_id: "tax_ids" },
+  "purchase.order.line": { product_uom: "uom_id", taxes_id: "tax_ids" },
+  "ir.attachment": { datas: "raw" },
+  "res.users": { groups_id: "group_ids" },
+};
+// deno-lint-ignore no-explicit-any
+async function exec19(crudo: ExecOdoo, model: string, method: string, args: unknown[], kw: Record<string, unknown> = {}): Promise<any> {
+  const al = (await serieOdoo()) >= 19 ? ALIAS19[model] : undefined;
+  if (!al) return await crudo(model, method, args, kw);
+  const nuevo = (f: string) => al[f] ?? f;
+  const viejoDe: Record<string, string> = {};
+  for (const [v, n] of Object.entries(al)) viejoDe[n] = v;
+  // deno-lint-ignore no-explicit-any
+  const trDom = (d: any) => Array.isArray(d)
+    ? d.map((x) => (Array.isArray(x) && typeof x[0] === "string") ? [nuevo(x[0]), x[1], x[2]] : x) : d;
+  // deno-lint-ignore no-explicit-any
+  const trVals = (o: any): any => {
+    if (Array.isArray(o)) return o.map(trVals);
+    if (!o || typeof o !== "object") return o;
+    // deno-lint-ignore no-explicit-any
+    const r: Record<string, any> = {};
+    for (const k of Object.keys(o)) r[nuevo(k)] = o[k];
+    return r;
+  };
+  let a = args;
+  if (method === "search_read" || method === "search" || method === "search_count") {
+    a = [trDom(args[0]), ...args.slice(1)];
+    if (Array.isArray(a[1])) a[1] = (a[1] as string[]).map(nuevo);
+  } else if (method === "read") {
+    a = Array.isArray(args[1]) ? [args[0], (args[1] as string[]).map(nuevo), ...args.slice(2)] : args;
+  } else if (method === "create") {
+    a = [trVals(args[0]), ...args.slice(1)];
+  } else if (method === "write") {
+    a = [args[0], trVals(args[1]), ...args.slice(2)];
+  }
+  const k = { ...kw };
+  if (Array.isArray(k.fields)) k.fields = (k.fields as string[]).map(nuevo);
+  if (typeof k.order === "string") k.order = (k.order as string).split(",").map((p) => {
+    const t = p.trim().split(/\s+/); return [nuevo(t[0]), ...t.slice(1)].join(" ");
+  }).join(", ");
+  const res = await crudo(model, method, a, k);
+  // deno-lint-ignore no-explicit-any
+  const volver = (r: any) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+    const o = { ...r };
+    for (const n of Object.keys(viejoDe)) if (n in o) o[viejoDe[n]] = o[n];
+    return o;
+  };
+  return Array.isArray(res) ? res.map(volver) : volver(res);
+}
+
+async function exRaw(model: string, method: string, args: unknown[], kw: Row = {}): Promise<any> {
   return jsonrpc("object", "execute_kw", [ODOO_DB, await uid(), ODOO_KEY, model, method, args, { ...kw, context: CTX }]);
 }
+// Todo pasa por el puente de nombres de Odoo 19 (en la 18 no hace nada)
+const ex: ExecOdoo = (model, method, args, kw = {}) => exec19(exRaw, model, method, args, kw);
 const m2o = (v: any) => (Array.isArray(v) ? v[0] : null);
 const m2oName = (v: any) => (Array.isArray(v) ? String(v[1] ?? "") : "");
 const dia = (s: any) => (s ? String(s).slice(0, 10) : null);
@@ -459,7 +574,7 @@ export async function modoPlan() {
   }
 
   // 5) Producción hecha por día y producto (para calibrar la capacidad real)
-  const prodRaw = await ex("mrp.production", "read_group", [[["company_id", "=", 2], ["state", "=", "done"], ["date_start", ">=", desde]], ["product_qty:sum"], ["product_id", "date_start:day"]], { lazy: false }) as Row[];
+  const prodRaw = await agrupar(ex, "mrp.production", [["company_id", "=", 2], ["state", "=", "done"], ["date_start", ">=", desde]], ["product_qty:sum"], ["product_id", "date_start:day"]) as Row[];
   const prodPids = [...new Set(prodRaw.map((r) => m2o(r.product_id)).filter(Boolean))] as number[];
   const prodP = await productos(prodPids);
   const produccion = prodRaw.map((r) => ({ c: String(prodP.get(m2o(r.product_id))?.default_code || "").trim(), d: r["date_start:day"], q: Number(r.product_qty || 0), n: Number(r.__count || 0) })).filter((r) => r.c);

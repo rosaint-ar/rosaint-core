@@ -29,10 +29,98 @@ async function jsonrpc(service: string, method: string, args: unknown[]): Promis
 }
 let _uid: number | null = null;
 async function auth(): Promise<number> { if (_uid) return _uid; const uid = await jsonrpc("common", "authenticate", [ODOO_DB, ODOO_LOGIN, ODOO_KEY, {}]); if (!uid) throw new Error("Auth Odoo fallida"); _uid = uid as number; return _uid; }
-async function call(model: string, method: string, args: unknown[], kwargs: Record<string, unknown> = {}) {
+// ── Detecta en qué versión de Odoo estamos (18 o 19) y lo recuerda. Ver odoo-19-renombres-api.
+let _serieOdoo: number | null = null;
+async function serieOdoo(): Promise<number> {
+  if (_serieOdoo === null) {
+    try {
+      let _od = String(Deno.env.get("ODOO_URL") ?? "");
+      while (_od.endsWith("/")) _od = _od.slice(0, -1);
+      const r = await fetch(_od + "/jsonrpc", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service: "common", method: "version", args: [] }, id: 1 }),
+      });
+      const j = await r.json();
+      const m = String(j?.result?.server_serie ?? "18").match(/\d+/);
+      _serieOdoo = m ? Number(m[0]) : 18;
+    } catch { _serieOdoo = 18; }
+  }
+  return _serieOdoo;
+}
+// deno-lint-ignore no-explicit-any
+type ExecOdoo = (model: string, method: string, args: unknown[], kw?: Record<string, unknown>) => Promise<any>;
+// ── Odoo 19 renombró campos: puente transparente ────────────────────────────────────
+// Acá van SOLO renombres puros (mismo tipo y mismo significado). Al llamar traduce el
+// nombre viejo al nuevo, y en la respuesta vuelve a poner el viejo, así ninguna otra
+// línea del archivo cambia. Lo que no es un renombre puro (stock.valuation.layer,
+// account.account.deprecated, lot_producing_id, company_type…) se corrige a mano.
+// En Odoo 18 no hace absolutamente nada. Ver odoo-19-renombres-api.
+const ALIAS19: Record<string, Record<string, string>> = {
+  "mrp.bom": { product_uom_id: "uom_id" },
+  "mrp.bom.line": { product_uom_id: "uom_id" },
+  "mrp.production": { product_uom_id: "uom_id" },
+  "mrp.unbuild": { product_uom_id: "uom_id" },
+  "stock.move": { product_uom: "uom_id" },
+  "stock.move.line": { product_uom_id: "uom_id" },
+  "stock.quant": { product_uom_id: "uom_id" },
+  "stock.lot": { product_uom_id: "uom_id" },
+  "sale.order.line": { product_uom: "product_uom_id", tax_id: "tax_ids" },
+  "purchase.order.line": { product_uom: "uom_id", taxes_id: "tax_ids" },
+  "ir.attachment": { datas: "raw" },
+  "res.users": { groups_id: "group_ids" },
+};
+// deno-lint-ignore no-explicit-any
+async function exec19(crudo: ExecOdoo, model: string, method: string, args: unknown[], kw: Record<string, unknown> = {}): Promise<any> {
+  const al = (await serieOdoo()) >= 19 ? ALIAS19[model] : undefined;
+  if (!al) return await crudo(model, method, args, kw);
+  const nuevo = (f: string) => al[f] ?? f;
+  const viejoDe: Record<string, string> = {};
+  for (const [v, n] of Object.entries(al)) viejoDe[n] = v;
+  // deno-lint-ignore no-explicit-any
+  const trDom = (d: any) => Array.isArray(d)
+    ? d.map((x) => (Array.isArray(x) && typeof x[0] === "string") ? [nuevo(x[0]), x[1], x[2]] : x) : d;
+  // deno-lint-ignore no-explicit-any
+  const trVals = (o: any): any => {
+    if (Array.isArray(o)) return o.map(trVals);
+    if (!o || typeof o !== "object") return o;
+    // deno-lint-ignore no-explicit-any
+    const r: Record<string, any> = {};
+    for (const k of Object.keys(o)) r[nuevo(k)] = o[k];
+    return r;
+  };
+  let a = args;
+  if (method === "search_read" || method === "search" || method === "search_count") {
+    a = [trDom(args[0]), ...args.slice(1)];
+    if (Array.isArray(a[1])) a[1] = (a[1] as string[]).map(nuevo);
+  } else if (method === "read") {
+    a = Array.isArray(args[1]) ? [args[0], (args[1] as string[]).map(nuevo), ...args.slice(2)] : args;
+  } else if (method === "create") {
+    a = [trVals(args[0]), ...args.slice(1)];
+  } else if (method === "write") {
+    a = [args[0], trVals(args[1]), ...args.slice(2)];
+  }
+  const k = { ...kw };
+  if (Array.isArray(k.fields)) k.fields = (k.fields as string[]).map(nuevo);
+  if (typeof k.order === "string") k.order = (k.order as string).split(",").map((p) => {
+    const t = p.trim().split(/\s+/); return [nuevo(t[0]), ...t.slice(1)].join(" ");
+  }).join(", ");
+  const res = await crudo(model, method, a, k);
+  // deno-lint-ignore no-explicit-any
+  const volver = (r: any) => {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return r;
+    const o = { ...r };
+    for (const n of Object.keys(viejoDe)) if (n in o) o[viejoDe[n]] = o[n];
+    return o;
+  };
+  return Array.isArray(res) ? res.map(volver) : volver(res);
+}
+
+async function callRaw(model: string, method: string, args: unknown[], kwargs: Record<string, unknown> = {}) {
   const uid = await auth(); const ctx = { ...CTX, ...((kwargs.context as Record<string, unknown>) || {}) };
   return await jsonrpc("object", "execute_kw", [ODOO_DB, uid, ODOO_KEY, model, method, args, { ...kwargs, context: ctx }]);
 }
+// Todo pasa por el puente de nombres de Odoo 19 (en la 18 no hace nada)
+const call: ExecOdoo = (model, method, args, kw = {}) => exec19(callRaw, model, method, args, kw);
 async function producto(cod: string): Promise<Row> {
   const r = await call("product.product", "search_read", [[["default_code", "=", cod]]], { fields: ["id", "name", "qty_available", "virtual_available", "uom_id"] }) as Row[];
   if (!r.length) throw new Error("No existe " + cod); return r[0];
@@ -152,7 +240,8 @@ Deno.serve(async (req: Request) => {
       // mo_ver {codigo, mo} → estado y componentes; mo_confirmar {codigo, mo, consumos:{codigoComp: qty}} → fija consumos y la marca hecha
       const nombre = String(body.mo || "").trim(); if (!nombre) throw new Error("Falta mo");
       const mos = await call("mrp.production", "search_read", [[["name", "=", nombre], ["company_id", "=", COMPANY_ID]]],
-        { fields: ["id", "name", "state", "product_id", "product_qty", "qty_producing", "lot_producing_id", "move_raw_ids", "move_finished_ids"] }) as Row[];
+        { fields: ["id", "name", "state", "product_id", "product_qty", "qty_producing",
+          ...(await serieOdoo() < 19 ? ["lot_producing_id"] : ["lot_producing_ids"]), "move_raw_ids", "move_finished_ids"] }) as Row[];
       if (mos.length !== 1) throw new Error("No encuentro la orden " + nombre);
       const mo = mos[0];
       if (m2oName(mo.product_id).indexOf(`[${cod}]`) < 0) throw new Error(`La orden ${nombre} no es de ${cod}`);
@@ -165,7 +254,10 @@ Deno.serve(async (req: Request) => {
         const lots = lotIds.length ? await call("stock.lot", "read", [lotIds], { fields: ["id", "name", "expiration_date"] }) as Row[] : [];
         const vto = new Map(lots.map((l) => [l.id, l.expiration_date]));
         const lotes = ml.map((l) => ({ componente: m2oName(l.product_id), lote: m2oName(l.lot_id) || null, cantidad: l.quantity, vence: Array.isArray(l.lot_id) ? vto.get((l.lot_id as unknown[])[0]) || null : null }));
-        return new Response(JSON.stringify({ ok: true, accion, mo: { id: mo.id, estado: mo.state, producto: m2oName(mo.product_id), qty: mo.product_qty, producing: mo.qty_producing, lote: m2oName(mo.lot_producing_id) }, componentes: verRaw(raw), lotes }), { headers: cors });
+        return new Response(JSON.stringify({ ok: true, accion, mo: { id: mo.id, estado: mo.state, producto: m2oName(mo.product_id), qty: mo.product_qty, producing: mo.qty_producing, lote: await serieOdoo() < 19 ? m2oName(mo.lot_producing_id)
+          : (((mo.lot_producing_ids as number[]) || []).length
+              ? ((await call("stock.lot", "read", [mo.lot_producing_ids as number[], ["name"]]) as Row[]).map((l) => String(l.name)).join(", "))
+              : "") }, componentes: verRaw(raw), lotes }), { headers: cors });
       }
       if (accion === "mo_confirmar" && body.aceptar_vencidos === true && String(mo.state) === "to_close") {
         const res2 = await call("mrp.production", "button_mark_done", [[mo.id]], { context: { skip_expired: true, skip_consumption: true } });
@@ -174,11 +266,13 @@ Deno.serve(async (req: Request) => {
       }
       if (["done", "cancel"].includes(String(mo.state))) throw new Error(`La orden ya está ${mo.state}`);
       const consumos = (body.consumos || {}) as Record<string, number>;
-      if (!mo.lot_producing_id && body.lote) {
+      const loteYa = await serieOdoo() < 19 ? mo.lot_producing_id : ((mo.lot_producing_ids as unknown[]) || []).length;
+      if (!loteYa && body.lote) {
         const pp = (mo.product_id as unknown[])[0] as number; const ln = String(body.lote);
         const ex = await call("stock.lot", "search", [[["name", "=", ln], ["product_id", "=", pp], ["company_id", "=", COMPANY_ID]]]) as number[];
         const lid = ex.length ? ex[0] : await call("stock.lot", "create", [{ name: ln, product_id: pp, company_id: COMPANY_ID }]) as number;
-        await call("mrp.production", "write", [[mo.id], { lot_producing_id: lid }]);
+        await call("mrp.production", "write", [[mo.id], await serieOdoo() < 19
+          ? { lot_producing_id: lid } : { lot_producing_ids: [[6, 0, [lid]]] }]);
       }
       if (!Number(mo.qty_producing)) await call("mrp.production", "write", [[mo.id], { qty_producing: mo.product_qty }]);
       await call("mrp.production", "action_assign", [[mo.id]]);  // reserva de lotes antes de fijar cantidades
