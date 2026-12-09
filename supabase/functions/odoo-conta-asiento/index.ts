@@ -1722,6 +1722,32 @@ async function retiro_generico(body: Rec): Promise<Rec> {
   return { ok: true, dry_run: dry, log };
 }
 
+// Lote "quitar_ajenos" (9-dic-2026): Diego: «no cargues nada que no tenga que ver con Rosaint; esos pagos los dejamos
+// aparte como muchos otros personales». Anula (no borra) las 7 compras de VEP de otra CUIT cargadas el 9/12 en
+// «Gastos personales» y sus pagos: desvincula, pago a borrador y anulado, compra a borrador y anulada.
+const AJENOS = [48972, 48973, 48974, 48975, 48976, 48977, 48978];
+async function quitar_ajenos(body: Rec): Promise<Rec> {
+  const dry = !!body.dry_run; const log: Rec[] = [];
+  for (const id of AJENOS) {
+    const m = (await ex("account.move", "read", [[id], ["name", "ref", "state", "amount_total", "partner_id", "journal_id"]]) as Rec[])[0];
+    if (!m || m.state === "cancel") { log.push({ id, ya: m?.state }); continue; }
+    if (m2o(m.partner_id) !== 1091 || !/^Otros gastos personales/.test(String(m.ref || ""))) { log.push({ id, error: "no es el esperado", m }); continue; }
+    const lp = (await ex("account.move.line", "search_read", [[["move_id", "=", id], ["account_id.account_type", "=", "liability_payable"]]], { fields: ["id", "matched_debit_ids"] }) as Rec[])[0];
+    const parc = (lp.matched_debit_ids as number[]).length ? await ex("account.partial.reconcile", "read", [lp.matched_debit_ids, ["debit_move_id"]]) as Rec[] : [];
+    const lpag = parc.length ? await ex("account.move.line", "read", [parc.map(p => m2o(p.debit_move_id)), ["payment_id"]]) as Rec[] : [];
+    const pays = [...new Set(lpag.map(l => m2o(l.payment_id)).filter(Boolean))] as number[];
+    const fila: Rec = { compra: m.name, importe: m.amount_total, pagos: pays };
+    if (dry) { log.push(fila); continue; }
+    if (parc.length) await ex("account.move.line", "remove_move_reconcile", [[lp.id]]);
+    for (const p of pays) { await ex("account.payment", "action_draft", [[p]]); await ex("account.payment", "action_cancel", [[p]]); }
+    await ex("account.move", "button_draft", [[id]]); await ex("account.move", "button_cancel", [[id]]);
+    const fin = (await ex("account.move", "read", [[id], ["state"]]) as Rec[])[0];
+    const fp = pays.length ? await ex("account.payment", "read", [pays, ["state"]]) as Rec[] : [];
+    Object.assign(fila, { compra_estado: fin.state, pagos_estado: fp.map(x => x.state) }); log.push(fila);
+  }
+  return { ok: true, dry_run: dry, log };
+}
+
 Deno.serve(async (req: Request) => {
   const h = { "Content-Type": "application/json" };
   const clave = Deno.env.get("CONTROL_CRON_KEY") || "";
@@ -1757,6 +1783,7 @@ Deno.serve(async (req: Request) => {
     if (body.lote === "lisandro_ajuste") return new Response(JSON.stringify(await lisandro_ajuste(body)), { headers: h });
     if (body.lote === "personales_gpt") return new Response(JSON.stringify(await personales_gpt(body)), { headers: h });
     if (body.lote === "retiro_generico") return new Response(JSON.stringify(await retiro_generico(body)), { headers: h });
+    if (body.lote === "quitar_ajenos") return new Response(JSON.stringify(await quitar_ajenos(body)), { headers: h });
     if (body.lote === "retiros_titular") return new Response(JSON.stringify(await retiros_titular(body)), { headers: h });
     if (body.lote === "pago_fecha") return new Response(JSON.stringify(await pago_fecha(body)), { headers: h });
     if (body.lote === "conciliar_sueldos") return new Response(JSON.stringify(await conciliar_sueldos(body)), { headers: h });
