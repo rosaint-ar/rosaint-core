@@ -1748,6 +1748,81 @@ async function quitar_ajenos(body: Rec): Promise<Rec> {
   return { ok: true, dry_run: dry, log };
 }
 
+// Lote "agenda_sync" (9-dic-2026): mantiene la agenda del Core (public.vencimientos) al día con Odoo, sola.
+// Pedido de Diego: «que se vaya actualizando y que salga cuando registremos los pagos».
+//   1) Marca pagado todo vencimiento cuya clave (ref del asiento) ya está registrada en Odoo: pagos de IVA, IIBB,
+//      autónomos y cuotas de planes (IVA-AAAA-MM-PAGO, IIBB-CM-AAAA-MM-PAGO, AUTONOMOS-AAAA-MM-PAGO, PLAN-…-Cnn);
+//      la presentación de IVA (clave IVA-AAAA-MM) cuando la liquidación está cargada; facturas (FAC:<ref>) cuando
+//      la factura está pagada. Pone cómo, fecha y asiento; si lo pagado difiere de lo agendado lo anota.
+//   2) Completa el importe del pago de IVA / IIBB con el saldo de la liquidación del mes, apenas se carga.
+//   3) Crea los vencimientos de los próximos meses que falten: autónomos (día 5), IIBB CM (día 15), IVA presentación
+//      (día 18) y pago (día 18, dos meses después, plazo PyME). Las cuotas de los planes ya están cargadas hasta 2028.
+// Corre todos los días por cron (cron.job «agenda-sync») y se puede llamar a mano: { lote: "agenda_sync", dry_run? }.
+const SB_URL = Deno.env.get("SUPABASE_URL") || ""; const SB_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+const sbH = { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY, "Content-Type": "application/json" };
+const m2oN = (v: unknown) => Array.isArray(v) ? String((v as unknown[])[1]) : "";
+const MES_NOM = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+const fmtP = (n: number) => "$" + n.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const ddmm = (f: string) => f.slice(8, 10) + "/" + f.slice(5, 7);
+const masMes = (ym: string, k: number) => { const [y, m] = ym.split("-").map(Number); const d = new Date(Date.UTC(y, m - 1 + k, 1)); return d.toISOString().slice(0, 7); };
+async function agenda_sync(body: Rec): Promise<Rec> {
+  const dry = !!body.dry_run; const log: Rec[] = [];
+  if (!SB_URL || !SB_KEY) return { ok: false, error: "faltan SUPABASE_URL / SERVICE_ROLE en la función" };
+  const get = async (q: string) => { const r = await fetch(`${SB_URL}/rest/v1/vencimientos?${q}`, { headers: sbH }); if (!r.ok) throw new Error("agenda: " + await r.text()); return await r.json() as Rec[]; };
+  const patch = async (id: number, v: Rec) => { if (dry) return; const r = await fetch(`${SB_URL}/rest/v1/vencimientos?id=eq.${id}`, { method: "PATCH", headers: sbH, body: JSON.stringify({ ...v, actualizado: new Date().toISOString() }) }); if (!r.ok) throw new Error("agenda patch: " + await r.text()); };
+  const saldoLiq = async (ref: string, code: string) => {
+    const ls = await ex("account.move.line", "search_read", [[["move_id.ref", "=", ref], ["account_id.code", "=", code], ["parent_state", "=", "posted"], ["company_id", "=", C]]], { fields: ["credit", "debit"] }) as Rec[];
+    return ls.length ? r2(ls.reduce((s, l) => s + (l.credit as number) - (l.debit as number), 0)) : null;
+  };
+  const pend = await get("select=id,fecha,concepto,importe,estimado,estado,nota,clave&clave=not.is.null&estado=neq.pagado&order=fecha");
+  for (const v of pend) {
+    const clave = String(v.clave);
+    if (clave.startsWith("FAC:")) {
+      const f = (await ex("account.move", "search_read", [[["ref", "=", clave.slice(4)], ["company_id", "=", C], ["move_type", "=", "in_invoice"], ["state", "=", "posted"]]], { fields: ["name", "payment_state", "amount_total"] }) as Rec[])[0];
+      if (f && ["paid", "in_payment"].includes(String(f.payment_state))) {
+        const cambio = { estado: "pagado", como: "Registrado en Odoo", nota: [v.nota, `Odoo ${f.name} pagada · ${fmtP(f.amount_total as number)}`].filter(Boolean).join(" · ") };
+        await patch(v.id as number, cambio); log.push({ id: v.id, clave, pagado: f.name });
+      }
+      continue;
+    }
+    const m = (await ex("account.move", "search_read", [[["ref", "=", clave], ["company_id", "=", C], ["state", "=", "posted"]]], { fields: ["name", "date", "amount_total", "journal_id"] }) as Rec[])[0];
+    if (/^IVA-\d{4}-\d{2}$/.test(clave)) {   // presentación de IVA: hecha cuando la liquidación está en Odoo
+      if (m) { await patch(v.id as number, { estado: "pagado", como: "DDJJ registrada en Odoo", nota: [v.nota, `Odoo ${m.name}`].filter(Boolean).join(" · ") }); log.push({ id: v.id, clave, hecho: m.name }); }
+      continue;
+    }
+    if (m) {
+      const pagado = r2(m.amount_total as number), agendado = v.importe == null ? null : r2(Number(v.importe));
+      const dif = agendado !== null && Math.abs(pagado - agendado) >= 0.01 ? ` (agendado ${fmtP(agendado)}, diferencia ${fmtP(r2(pagado - agendado))})` : "";
+      const cambio = { estado: "pagado", importe: pagado, estimado: false, como: `${m2oN(m.journal_id)} ${ddmm(String(m.date))}`, nota: [v.nota, `Odoo ${m.name} · pagado ${fmtP(pagado)}${dif}`].filter(Boolean).join(" · ") };
+      await patch(v.id as number, cambio); log.push({ id: v.id, clave, pagado: m.name, importe: pagado, dif: dif || undefined });
+      continue;
+    }
+    // sin pago todavía: si es IVA o IIBB y la liquidación del mes ya está, completar el importe
+    const mi = clave.match(/^(IVA|IIBB-CM)-(\d{4}-\d{2})-PAGO$/);
+    if (mi && (v.importe == null || v.estimado)) {
+      const s = await saldoLiq(`${mi[1]}-${mi[2]}`, mi[1] === "IVA" ? "2.1.3.03.020" : "2.1.3.02.010");
+      if (s !== null && s > 0) { await patch(v.id as number, { importe: s, estimado: false }); log.push({ id: v.id, clave, importe_de_la_ddjj: s }); }
+    }
+  }
+  // próximos meses que falten
+  const hoy = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10); const mesHoy = hoy.slice(0, 7);
+  const ultAut = (await get("select=importe&impuesto=eq.Autónomos&clave=like.AUTONOMOS-*&importe=not.is.null&order=fecha.desc&limit=1"))[0];
+  const nuevos: Rec[] = [];
+  for (let k = 0; k <= 2; k++) {
+    const venceMes = masMes(mesHoy, k), per = masMes(venceMes, -1); const [py, pm] = per.split("-").map(Number); const nom = `${MES_NOM[pm - 1]} ${py}`;
+    nuevos.push({ fecha: `${venceMes}-05`, impuesto: "Autónomos", concepto: `Autónomos ${nom}`, importe: ultAut ? Number(ultAut.importe) : null, estimado: true, estado: "pendiente", clave: `AUTONOMOS-${per}-PAGO` });
+    nuevos.push({ fecha: `${venceMes}-15`, impuesto: "IIBB", concepto: `IIBB CM ${nom} (presentar y pagar)`, importe: null, estimado: true, estado: "pendiente", clave: `IIBB-CM-${per}-PAGO` });
+    const pagoIva = masMes(venceMes, 2);
+    nuevos.push({ fecha: `${venceMes}-18`, impuesto: "IVA", concepto: `IVA ${nom}: presentar DDJJ + Libro de IVA Digital (se paga el 18/${pagoIva.slice(5)}/${pagoIva.slice(0, 4)})`, importe: null, estimado: false, estado: "pendiente", clave: `IVA-${per}` });
+    nuevos.push({ fecha: `${pagoIva}-18`, impuesto: "IVA", concepto: `IVA ${nom} (pagar)`, importe: null, estimado: true, estado: "pendiente", clave: `IVA-${per}-PAGO` });
+  }
+  const existen = new Set((await get(`select=clave&clave=in.(${nuevos.map(n => `"${n.clave}"`).join(",")})`)).map(r => r.clave));
+  const faltan = nuevos.filter(n => !existen.has(n.clave) && String(n.fecha) >= hoy);
+  if (faltan.length && !dry) { const r = await fetch(`${SB_URL}/rest/v1/vencimientos?on_conflict=clave`, { method: "POST", headers: { ...sbH, Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify(faltan) }); if (!r.ok) throw new Error("agenda insert: " + await r.text()); }
+  if (faltan.length) log.push({ creados: faltan.map(n => `${n.fecha} ${n.concepto}`) });
+  return { ok: true, dry_run: dry, revisados: pend.length, log };
+}
+
 Deno.serve(async (req: Request) => {
   const h = { "Content-Type": "application/json" };
   const clave = Deno.env.get("CONTROL_CRON_KEY") || "";
@@ -1784,6 +1859,7 @@ Deno.serve(async (req: Request) => {
     if (body.lote === "personales_gpt") return new Response(JSON.stringify(await personales_gpt(body)), { headers: h });
     if (body.lote === "retiro_generico") return new Response(JSON.stringify(await retiro_generico(body)), { headers: h });
     if (body.lote === "quitar_ajenos") return new Response(JSON.stringify(await quitar_ajenos(body)), { headers: h });
+    if (body.lote === "agenda_sync") return new Response(JSON.stringify(await agenda_sync(body)), { headers: h });
     if (body.lote === "retiros_titular") return new Response(JSON.stringify(await retiros_titular(body)), { headers: h });
     if (body.lote === "pago_fecha") return new Response(JSON.stringify(await pago_fecha(body)), { headers: h });
     if (body.lote === "conciliar_sueldos") return new Response(JSON.stringify(await conciliar_sueldos(body)), { headers: h });
