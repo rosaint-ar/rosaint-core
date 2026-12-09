@@ -651,6 +651,8 @@ async function iibb_pago(body: Rec): Promise<Rec> {
 // y el saldo de la DDJJ son intereses resarcitorios → 5.5.1.01.040 Intereses fiscales.
 const IVA_PAGOS: Record<string, { fecha: string; capital: number; total: number; diario: number; nota: string }> = {
   "2026-07": { fecha: "2026-10-20", capital: 355663.56, total: 355989.59, diario: 42, nota: "pagado por Mercado Pago el 20/10 (vencía el 19/10), avisado por Diego" },
+  // 09/12/2026: intimado (SCT planilla 50002505511 nro. 1459); VEP consolidado 1717890654 = capital 875.847,77 + intereses 16.860,13; MP op. 193105536145
+  "2026-08": { fecha: "2026-12-09", capital: 875847.77, total: 892707.90, diario: 42, nota: "VEP 1717890654 pagado por Mercado Pago el 09/12 (op. 193105536145)" },
 };
 // Lote "ret_sircar": retenciones de IIBB sufridas que la CM03 computó y nunca entraron a Odoo (el cobro se registra
 // por el total, así que la retención no aparecía y la cuenta de retención quedaba negativa).
@@ -839,6 +841,8 @@ const PLAN_AUT2_CUOTAS: Record<string, { capital: number; interes: number; fecha
    [231981.72, 107174.19], [238361.22, 100794.69], [244916.15, 94239.76], [251651.35, 87504.56], [258571.76, 80584.15], [265682.48, 73473.43],
    [272988.75, 66167.16], [280495.94, 58659.97], [288209.58, 50946.33], [296135.34, 43020.57], [304279.06, 34876.85], [312646.74, 26509.17],
    [321244.52, 17911.39], [330078.63, 9077.28]].map(([capital, interes], k) => [String(k + 1), { capital, interes }]));
+// Pagos: cuota 1 rehabilitada (el débito del 16/11 y el del 26/11 rebotaron) → VEP 1717876020 pagado por Mercado Pago el 09/12, op. 193102815473
+Object.assign(PLAN_AUT2_CUOTAS["1"], { fecha: "2026-12-09", pagado: 346306.45, diario: 42 });
 async function aut_plan_w830182(body: Rec): Promise<Rec> {
   const dry = !!body.dry_run;
   const cap = r2(Object.values(PLAN_AUT2_CUOTAS).reduce((a, c) => a + c.capital, 0));
@@ -1321,6 +1325,7 @@ async function sueldo_ajuste(body: Rec): Promise<Rec> {
 // (Debe 2.1.3.05.010 / Haber cuenta del diario), conciliados entre sí. Sumar cada mes nuevo a la tabla.
 const AUT_MESES: Record<string, { importe: number; devengo: string; pago?: { fecha: string; diario: number; importe: number; detalle: string } }> = {
   "2026-10": { importe: 156541.75, devengo: "2026-10-31", pago: { fecha: "2026-11-05", diario: 42, importe: 156541.75, detalle: "Mercado Pago op. 186951616991" } },
+  "2026-11": { importe: 159563, devengo: "2026-11-30", pago: { fecha: "2026-12-09", diario: 42, importe: 159563, detalle: "VEP 1717894052, Mercado Pago op. 193105395441" } },
 };
 async function aut_mes(body: Rec): Promise<Rec> {
   const dry = !!body.dry_run; const mes = String(body.mes || ""); const a = AUT_MESES[mes];
@@ -1670,6 +1675,53 @@ async function personales_gpt(body: Rec): Promise<Rec> {
   return { ok: true, dry_run: dry, log };
 }
 
+// Lote "retiro_generico" (9-dic-2026): pasa compras ya cargadas en «Gastos personales» a «Otros gastos personales»
+// con un texto genérico (Diego: lo de terceros no tiene que figurar con nombre en Rosaint). Desvincula, borrador,
+// cuenta + texto, valida y revincula LOS MISMOS pagos; repone la fecha y frena si cambia saldo o fecha.
+const GENERICO: Record<number, string> = {
+  48972: "Otros gastos personales · may 2026", 48973: "Otros gastos personales · jun 2026", 48974: "Otros gastos personales · jul 2026",
+  48975: "Otros gastos personales · jul 2026", 48976: "Otros gastos personales · ago 2026", 48977: "Otros gastos personales · oct 2026",
+  48978: "Otros gastos personales · nov 2026",
+};
+async function retiro_generico(body: Rec): Promise<Rec> {
+  if (body.etiquetas_pagos) {   // texto de los renglones de los pagos = memo del pago (sin datos de terceros)
+    const pays = await ex("account.payment", "search_read", [[["partner_id", "=", 1091], ["company_id", "=", C]]], { fields: ["id", "memo", "move_id"] }) as Rec[];
+    const out: Rec[] = [];
+    for (const p of pays) { const ls = await ex("account.move.line", "search_read", [[["move_id", "=", m2o(p.move_id)]]], { fields: ["id", "name"] }) as Rec[];
+      const malos = ls.filter(l => /Emi/.test(String(l.name || ""))); if (!malos.length) continue;
+      try { await ex("account.move.line", "write", [malos.map(l => l.id), { name: "Pago " + p.memo }]); out.push({ pago: p.id, ok: true }); }
+      catch (e) { const mv = m2o(p.move_id) as number; await ex("account.move", "button_draft", [[mv]]); await ex("account.move", "write", [[mv], { line_ids: malos.map(l => [1, l.id, { name: "Pago " + p.memo }]) }]); await ex("account.move", "action_post", [[mv]]); out.push({ pago: p.id, via: "borrador" }); } }
+    return { ok: true, out };
+  }
+  const dry = !!body.dry_run; const log: Rec[] = []; const cta = await cuenta("3.4.1.01.090"); if (!cta) return { ok: false, error: "falta 3.4.1.01.090" };
+  for (const [sid, txt] of Object.entries(GENERICO)) {
+    const id = Number(sid);
+    const m = (await ex("account.move", "read", [[id], ["name", "date", "amount_total", "amount_residual", "state", "ref"]]) as Rec[])[0];
+    const lp = (await ex("account.move.line", "search_read", [[["move_id", "=", id], ["account_id.account_type", "=", "liability_payable"]]], { fields: ["id", "matched_debit_ids"] }) as Rec[])[0];
+    const parc = (lp.matched_debit_ids as number[]).length ? await ex("account.partial.reconcile", "read", [lp.matched_debit_ids, ["debit_move_id"]]) as Rec[] : [];
+    const contra = [...new Set(parc.map(p => m2o(p.debit_move_id) as number))];
+    const fila: Rec = { mov: m.name, de: m.ref, a: txt };
+    if (dry) { log.push(fila); continue; }
+    if (contra.length) await ex("account.move.line", "remove_move_reconcile", [[lp.id]]);
+    await ex("account.move", "button_draft", [[id]]);
+    const prods = await ex("account.move.line", "search_read", [[["move_id", "=", id], ["display_type", "=", "product"]]], { fields: ["id"] }) as Rec[];
+    await ex("account.move", "write", [[id], { ref: txt, line_ids: prods.map(p => [1, p.id, { name: txt, account_id: cta }]) }]);
+    await ex("account.move", "write", [[id], { date: m.date }]);
+    await ex("account.move", "action_post", [[id]]);
+    const lp2 = (await ex("account.move.line", "search_read", [[["move_id", "=", id], ["account_id.account_type", "=", "liability_payable"]]], { fields: ["id"] }) as Rec[])[0];
+    if (contra.length) await ex("account.move.line", "reconcile", [[lp2.id, ...contra]]);
+    const pays = contra.length ? await ex("account.move.line", "read", [contra, ["payment_id"]]) as Rec[] : [];
+    for (const p of pays) if (m2o(p.payment_id)) { try { await ex("account.payment", "write", [[m2o(p.payment_id)], { memo: txt }]); } catch (_) { /* sin memo */ } }
+    const fin = (await ex("account.move", "read", [[id], ["name", "date", "amount_total", "amount_residual", "state"]]) as Rec[])[0];
+    Object.assign(fila, { fecha: fin.date, ok: fin.date === m.date && r2(fin.amount_residual as number) === r2(m.amount_residual as number) && r2(fin.amount_total as number) === r2(m.amount_total as number) && fin.state === "posted" });
+    log.push(fila); if (!fila.ok) return { ok: false, error: "no quedó igual: se frena", log };
+  }
+  // la subcuenta específica queda vacía: se borra
+  const sub = await cuenta("3.4.1.01.060");
+  if (sub && !dry) { const n = await ex("account.move.line", "search_count", [[["account_id", "=", sub]]]) as number; if (n === 0) { await ex("account.account", "unlink", [[sub]]); log.push({ borrada: "3.4.1.01.060" }); } else log.push({ no_se_borra: "3.4.1.01.060", renglones: n }); }
+  return { ok: true, dry_run: dry, log };
+}
+
 Deno.serve(async (req: Request) => {
   const h = { "Content-Type": "application/json" };
   const clave = Deno.env.get("CONTROL_CRON_KEY") || "";
@@ -1704,6 +1756,7 @@ Deno.serve(async (req: Request) => {
     if (body.lote === "conciliar_neto") return new Response(JSON.stringify(await conciliar_neto(body)), { headers: h });
     if (body.lote === "lisandro_ajuste") return new Response(JSON.stringify(await lisandro_ajuste(body)), { headers: h });
     if (body.lote === "personales_gpt") return new Response(JSON.stringify(await personales_gpt(body)), { headers: h });
+    if (body.lote === "retiro_generico") return new Response(JSON.stringify(await retiro_generico(body)), { headers: h });
     if (body.lote === "retiros_titular") return new Response(JSON.stringify(await retiros_titular(body)), { headers: h });
     if (body.lote === "pago_fecha") return new Response(JSON.stringify(await pago_fecha(body)), { headers: h });
     if (body.lote === "conciliar_sueldos") return new Response(JSON.stringify(await conciliar_sueldos(body)), { headers: h });
