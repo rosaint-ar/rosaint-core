@@ -37,6 +37,10 @@ const CATS: Record<string, { code: string; account: number; label: string }> = {
   higiene:     { code: "", account: 758, label: "Higiene y Seguridad (5.1.2.01.100)" },
   // comisiones del banco (cuenta existente Gastos Bancarios), sin producto: el texto va en linea_nombre
   bancarios:   { code: "", account: 821, label: "Gastos Bancarios (5.5.1.01.050)" },
+  // combustible (Saby, PAE…): GA06 con IVA + impuestos internos (tax 149) como "percepciones" con el importe de ARCA
+  combustible: { code: "GA06", account: 0, label: "Combustible → Movilidad y viáticos (5.2.1.01.050)" },
+  // factura de envases que el proveedor anuló con NC (no entra mercadería): sin producto ni stock, a la cuenta Envases
+  envases_anulada: { code: "", account: 932, label: "Envases (1.1.6.01.015), sin stock: factura anulada por NC" },
   // hosting, dominios y abonos de software (16-nov-2026): sin producto, el texto va en linea_nombre
   software:    { code: "", account: 783, label: "Software y suscripciones (5.3.1.01.090)" },
 };
@@ -108,7 +112,7 @@ const ACENTOS: Record<string, string> = {
   dean: "Deán", cordoba: "Córdoba", tucuman: "Tucumán", neuquen: "Neuquén", constitucion: "Constitución", belgrano: "Belgrano", rios: "Ríos",
   sarmiento: "Sarmiento", moron: "Morón", ituzaingo: "Ituzaingó",
   // marcas con mayúsculas propias
-  eyg: "EyG", fravega: "Frávega", parana: "Paraná",
+  eyg: "EyG", fravega: "Frávega", parana: "Paraná", mejia: "Mejía",
 };
 const SOCIEDAD: [RegExp, string][] = [
   [/\bSOCIEDAD ANONIMA COMERCIAL E INDUSTRIAL\b/g, "S.A.C.I."], [/\bSOCIEDAD ANONIMA\b/g, "S.A."],
@@ -386,8 +390,8 @@ async function cargar(sb: any, body: Rec) {
     ? detalle.map((l, i) => ({ ...(prod[0].id ? { product_id: prod[0].id } : {}), name: String(l.nombre).trim(), account_id: cuentaCat, quantity: +l.cantidad, price_unit: +l.precio,
         tax_ids: [[6, 0, [taxIva, ...(i === 0 ? perc.map((p) => p.tax) : [])]]] }))
     : doc.letra === "A"
-    ? [{ product_id: prod[0].id, account_id: cuentaCat, quantity: 1, price_unit: neto, ...nombreLinea, tax_ids: [[6, 0, [...(taxIva ? [taxIva] : [TAX.noGravado]), ...perc.map((p) => p.tax)]]] },
-       ...(nograv ? [{ product_id: prod[0].id, account_id: cuentaCat, quantity: 1, price_unit: nograv, tax_ids: [[6, 0, [TAX.noGravado]]] }] : [])]
+    ? [{ ...(prod[0].id ? { product_id: prod[0].id } : {}), account_id: cuentaCat, quantity: 1, price_unit: neto, ...nombreLinea, tax_ids: [[6, 0, [...(taxIva ? [taxIva] : [TAX.noGravado]), ...perc.map((p) => p.tax)]]] },
+       ...(nograv ? [{ ...(prod[0].id ? { product_id: prod[0].id } : {}), account_id: cuentaCat, quantity: 1, price_unit: nograv, ...(body.linea_nombre ? { name: String(body.linea_nombre) + " (no gravado)" } : {}), tax_ids: [[6, 0, [TAX.noGravado]]] }] : [])]
     : [{ ...(prod[0].id ? { product_id: prod[0].id } : {}), account_id: cuentaCat, quantity: 1, price_unit: total, ...nombreLinea, tax_ids: [[6, 0, [TAX.noAplica]]] }];
   // NC de una compra cancelada: se crea como REVERSIÓN de la factura que anula (misma forma que el lote compras_b)
   let faAnulada: Rec | null = null;
@@ -1082,6 +1086,73 @@ async function pagar(body: Rec) {
   return { ok: true, plan, comprobante: (await ex("account.move", "read", [[m.id], ["name", "amount_total", "amount_residual", "payment_state"]]) as Rec[])[0] };
 }
 
+// Conciliaciones del apunte de proveedor de un comprobante: las otras líneas (pagos, NC) para volver a conciliar igual
+async function contraDe(moveId: number): Promise<{ lp: Rec; contra: number[] }> {
+  const lp = await lineaPagar(moveId);
+  const ids = [...(lp.matched_debit_ids || []), ...(lp.matched_credit_ids || [])] as number[];
+  const parc = ids.length ? await ex("account.partial.reconcile", "read", [ids, ["debit_move_id", "credit_move_id"]]) as Rec[] : [];
+  return { lp, contra: [...new Set(parc.map((p) => [m2o(p.debit_move_id), m2o(p.credit_move_id)]).flat().filter((x) => x !== lp.id))] as number[] };
+}
+async function reconciliarCon(moveId: number, contra: number[]) {
+  if (!contra.length) return;
+  const lp = await lineaPagar(moveId);
+  const vivas = (await ex("account.move.line", "search_read", [[["id", "in", contra], ["reconciled", "=", false]]], { fields: ["id"] }) as Rec[]).map((x) => x.id as number);
+  if (!lp.reconciled && vivas.length) await ex("account.move.line", "reconcile", [[lp.id, ...vivas]]);
+}
+
+// renumerar {comprobante, numero, dry_run} — corrige el número (punto de venta / número) de un comprobante de proveedor
+// mal tipeado, contra ARCA. No toca importes: desconcilia, borrador, cambia número y nombre, publica, vuelve a conciliar.
+async function renumerar(body: Rec) {
+  const m = (await ex("account.move", "search_read", [[["name", "=", String(body.comprobante || "")], ["company_id", "=", C], ["move_type", "in", ["in_invoice", "in_refund"]], ["state", "=", "posted"]]], { fields: ["id", "name", "partner_id", "amount_total", "amount_tax", "date"] }) as Rec[])[0];
+  if (!m) return { ok: false, error: "No encuentro " + body.comprobante };
+  const numero = String(body.numero || "");
+  if (!/^\d{5}-\d{8}$/.test(numero)) return { ok: false, error: "Número con formato PPPPP-NNNNNNNN" };
+  const nuevo = `${String(m.name).split(" ")[0]} ${numero}`;
+  const ya = await ex("account.move", "search_count", [[["name", "=", nuevo], ["partner_id", "=", m2o(m.partner_id)], ["state", "!=", "cancel"]]]) as number;
+  if (ya) return { ok: false, error: `Ya existe ${nuevo} para ${m.partner_id[1]}` };
+  const plan = { comprobante: m.name, nuevo, proveedor: m.partner_id[1], total: m.amount_total };
+  if (body.dry_run) return { ok: true, dry_run: true, plan };
+  const { lp, contra } = await contraDe(m.id);
+  if (contra.length) await ex("account.move.line", "remove_move_reconcile", [[lp.id]]);
+  await ex("account.move", "button_draft", [[m.id]]);
+  await ex("account.move", "write", [[m.id], { l10n_latam_document_number: numero, name: nuevo }]);
+  await ex("account.move", "action_post", [[m.id]]);
+  await reconciliarCon(m.id, contra);
+  const fin = (await ex("account.move", "read", [[m.id], ["name", "amount_total", "amount_tax", "amount_residual", "payment_state"]]) as Rec[])[0];
+  if (fin.amount_total !== m.amount_total || fin.amount_tax !== m.amount_tax) return { ok: false, error: `${fin.name}: cambiaron los importes (${fin.amount_total}/${fin.amount_tax}): revisar`, fin };
+  return { ok: true, plan, comprobante: fin };
+}
+
+// reemplazar_por_factura {comprobante_viejo, comp, categoria, linea_nombre, dry_run} — un gasto cargado sin factura
+// (CSC, ej. honorarios provisorios) cuando llega la factura real: se crea la factura (cargar) y el pago que tenía el
+// viejo pasa a la nueva; el viejo queda cancelado. Mismo total; si algo falla, el viejo vuelve a como estaba.
+async function reemplazarPorFactura(sb: any, body: Rec) {
+  const v = (await ex("account.move", "search_read", [[["name", "=", String(body.comprobante_viejo || "")], ["company_id", "=", C], ["move_type", "=", "in_invoice"], ["state", "=", "posted"]]], { fields: ["id", "name", "partner_id", "amount_total", "amount_total_signed", "amount_tax", "date", "ref"] }) as Rec[])[0];
+  if (!v) return { ok: false, error: "No encuentro " + body.comprobante_viejo };
+  if (v.amount_tax) return { ok: false, error: `${v.name} tiene impuestos: reemplazalo a mano` };
+  const c = body.comp || {};
+  if (Math.abs(Math.abs(v.amount_total_signed) - Math.abs(+c.total || 0)) > 0.005) return { ok: false, error: `${v.name} es por ${v.amount_total} y la factura por ${c.total}` };
+  if (digitos(c.cuit) !== digitos(((await ex("res.partner", "read", [[m2o(v.partner_id)], ["vat"]]) as Rec[])[0] || {}).vat)) return { ok: false, error: "El CUIT de la factura no es el del proveedor del comprobante viejo" };
+  const ensayo = await cargar(sb, { ...body, comp: c, pago: null, dry_run: true });
+  if (!ensayo.ok) return ensayo;
+  const plan = { viejo: v.name, queda_cancelado: true, nueva: ensayo.plan, pago: "el del comprobante viejo pasa a la factura nueva" };
+  if (body.dry_run) return { ok: true, dry_run: true, plan };
+  const { lp, contra } = await contraDe(v.id);
+  if (contra.length) await ex("account.move.line", "remove_move_reconcile", [[lp.id]]);
+  await ex("account.move", "button_draft", [[v.id]]);
+  await ex("account.move", "button_cancel", [[v.id]]);
+  const r = await cargar(sb, { ...body, comp: c, pago: null, dry_run: false });
+  if (!r.ok) {
+    await ex("account.move", "button_draft", [[v.id]]); await ex("account.move", "action_post", [[v.id]]); await reconciliarCon(v.id, contra);
+    return { ok: false, error: "No se pudo cargar la factura (" + r.error + "): el comprobante viejo quedó como estaba" };
+  }
+  const nid = r.comprobante.id ?? (await ex("account.move", "search_read", [[["name", "=", r.comprobante.name], ["partner_id", "=", m2o(v.partner_id)]]], { fields: ["id"] }) as Rec[])[0].id;
+  await reconciliarCon(nid, contra);
+  await ex("account.move", "message_post", [[v.id]], { body: `Reemplazado por ${r.comprobante.name} (llegó la factura).` });
+  const fin = (await ex("account.move", "read", [[nid], ["name", "amount_total", "amount_residual", "payment_state"]]) as Rec[])[0];
+  return { ok: true, plan, comprobante: fin, viejo: (await ex("account.move", "read", [[v.id], ["name", "state"]]) as Rec[])[0] };
+}
+
 // cerrar_saldo {comprobante, fecha, dry_run} — un comprobante de proveedor que quedó con un saldo de centavos (≤ $1)
 // se cierra contra "Ajuste por redondeo" (4.2.1.01.030) con un asiento chico conciliado. No toca el comprobante.
 async function cerrarSaldo(body: Rec) {
@@ -1197,6 +1268,8 @@ _servirConGuardia(async (req: Request) => {
     else if (modo === "pagar") out = await pagar(body);
     else if (modo === "cerrar_saldo") out = await cerrarSaldo(body);
     else if (modo === "anular_asiento") out = await anularAsiento(body);
+    else if (modo === "renumerar") out = await renumerar(body);
+    else if (modo === "reemplazar_por_factura") out = await reemplazarPorFactura(sb, body);
     else if (modo === "corregir_arca") out = await corregirArca(body);
     else if (modo === "padron") {
       // propuesta (NO escribe): nombre con el formato de Diego + domicilio fiscal, contra lo que hay hoy en Odoo
