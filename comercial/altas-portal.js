@@ -18,7 +18,8 @@
     selected = null,
     pending = null,
     busy = false,
-    current = null;
+    current = null,
+    chosenCustomer = null;
   const states = {
     recibida: "Recibida",
     revisar: "En revisión",
@@ -64,6 +65,7 @@ ${!s.resume?'<details class="alta-extra"><summary>No aprobar esta solicitud</sum
     $('#detalle').innerHTML=`<article class="alta-panel alta-simple"><p class="eyebrow">${e(states[a.estado])}</p><h2>${e(p?.name?.trim()||a.nombre_propuesto||d.razon)}</h2><p class="alta-simple-contact">${e(d.cartel||opts.tipos[d.tipo]||d.tipo)} · ${e(fiscal)}</p>
 <dl><dt>Correo para ingresar</dt><dd>${e(a.email)}</dd><dt>${e(d.documento_tipo||'CUIT')}</dt><dd>${e(a.cuit)}</dd><dt>Teléfono</dt><dd>${e(d.telefono)}</dd><dt>Domicilio solicitado</dt><dd>${e([d.calle,d.complemento,d.localidad,d.provincia].filter(Boolean).join(', '))}</dd></dl>
 <div class="alta-match"><span aria-hidden="true">✓</span><div><strong>${s.new_client?'Nueva cuenta':'Cliente identificado'}</strong><p>${e(s.reason)}</p></div></div>
+${s.recovery?`<div class="altas-note"><strong>Recuperar el acceso archivado</strong><p>Se vinculará el acceso de ${e(s.recovery)} a esta ficha vigente. La ficha anterior y su historial se conservan archivados.</p></div>`:''}
 ${s.resume?`<div class="altas-note error"><strong>La aprobación quedó incompleta</strong><p>${e(lastError||'No se pudo terminar la activación.')}</p><p>Se retomarán los cambios ya aprobados.</p></div>`:s.changes.length?`<section class="alta-simple-changes"><h3>Se actualizará al aprobar</h3><div class="alta-diff-table">${s.changes.map(c=>`<div class="alta-diff-row"><strong>${e(c.label)}</strong><span><small>Actual</small>${e(c.current)}</span><span><small>Nuevo</small>${e(c.proposed)}</span></div>`).join('')}</div></section>`:!s.new_client?'<p class="alta-no-changes">Los datos del cliente ya están actualizados.</p>':''}
 ${s.access_change?`<div class="altas-note"><strong>Nuevo correo de acceso</strong><p>Ingresará con <b>${e(a.email)}</b>. Se deshabilitará el acceso anterior: ${s.previous_logins.map(e).join(', ')}. Se conserva la misma ficha y su historial.</p></div>`:''}
 <p class="alta-preserve">${s.new_client?'Se creará la ficha con estos datos y las condiciones profesionales habituales.':'Se conservan los datos que no cambiaron, la condición fiscal, las condiciones comerciales y todo el historial. Los campos vacíos no borran información.'} ${d.clave_elegida?'Podrá ingresar con la contraseña elegida al registrarse.':'Recibirá un enlace para crear su contraseña.'}</p>
@@ -77,6 +79,12 @@ ${s.access_change?`<div class="altas-note"><strong>Nuevo correo de acceso</stron
   }
   function accessLinkPanel(){
     return `<section class="alta-access-link"><h3>Crear una nueva contraseña</h3><p>Generá un enlace personal para compartir con este cliente por WhatsApp. No tiene que solicitar ni esperar un correo.</p><button class="btn" data-action="generar-enlace">Generar enlace de acceso</button><div id="enlace-acceso" aria-live="polite"></div></section>`;
+  }
+  function selectionView(r){
+    const a=r.solicitud,candidates=r.candidatos||[],reason=r.resumen_automatico?.reason||'No se pudo cargar la ficha.';
+    $('#detalle').innerHTML=`<article class="alta-panel alta-simple"><p class="eyebrow">SOLICITUD DE ACCESO</p><h2>${e(a.datos.razon)}</h2><p>${e(a.email)}</p><dl><dt>Documento</dt><dd>${e(a.cuit)}</dd><dt>Teléfono</dt><dd>${e(a.datos.telefono)}</dd></dl><div class="altas-note">${e(reason)}</div>
+${candidates.length?`<label for="elegir-cliente">Usar esta ficha de cliente<select id="elegir-cliente"><option value="">Elegí la ficha vigente</option>${candidates.map(p=>`<option value="${p.id}" ${p.active?'':'disabled'}>${e(p.name)} · ${e(p.vat||'sin documento')} · ${p.active?'vigente':'archivada'}${p.documento_coincide?' · mismo documento':''}</option>`).join('')}</select></label><p class="alta-preserve">Se conservarán su documento, condiciones e historial. No se fusionan ni eliminan fichas.</p>`:''}
+<details class="alta-extra"><summary>Otras opciones</summary><button class="btn" data-action="manual">Abrir revisión detallada</button><label>Motivo para rechazar<textarea id="motivo" rows="2"></textarea></label><button class="btn btn-danger" data-action="rechazar">Rechazar solicitud</button></details></article>`;
   }
   async function api(accion, data = {}) {
     const {
@@ -107,14 +115,15 @@ ${s.access_change?`<div class="altas-note"><strong>Nuevo correo de acceso</stron
   async function task(fn) {
     if (busy) return;
     busy = true;
-    document.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    const enabled=[...document.querySelectorAll("#solicitudes-panel button:not(:disabled), #recargar:not(:disabled)")];
+    enabled.forEach(b=>b.disabled=true);
     try {
       await fn();
     } catch (err) {
       notice(err.message, true);
     } finally {
       busy = false;
-      document.querySelectorAll("button").forEach((b) => (b.disabled = false));
+      enabled.forEach(b=>b.disabled=false);
     }
   }
   function list() {
@@ -152,12 +161,13 @@ ${s.access_change?`<div class="altas-note"><strong>Nuevo correo de acceso</stron
       await detail(selected);
   }
   async function detail(id,manual=false,skipRefresh=false) {
+    if(id!==selected)chosenCustomer=null;
     const item=items.find(a=>a.id===id);let refreshError='';
     if(!manual&&!skipRefresh&&['recibida','revisar'].includes(item?.estado)){
       notice('Comprobando la ficha en Odoo…');
       try{await api('revisar_odoo',{id});}catch(err){refreshError=err.message;}
     }
-    const r = await api("detalle", { id });
+    const r = await api("detalle", { id,cliente_elegido:chosenCustomer });
     current=r;
     selected = id;
     items=items.map(item=>item.id===id?r.solicitud:item);
@@ -167,9 +177,10 @@ ${s.access_change?`<div class="altas-note"><strong>Nuevo correo de acceso</stron
       closed = ["aprobada", "rechazada", "aprobando"].includes(a.estado),
       saved = a.aprobacion || {};
     list();
-    if(!manual&&a.estado==='aprobada'){resolvedView(r);$('#detalle .alta-extra').insertAdjacentHTML('beforebegin',accessLinkPanel());return;}
+    if(!manual&&a.estado==='aprobada'){resolvedView(r);$('#detalle .alta-extra').insertAdjacentHTML('beforebegin',accessLinkPanel()+`<button class="btn" data-action="gestionar-acceso">Cambiar correo o gestionar acceso</button>`);return;}
     if(!manual&&!refreshError&&r.resumen_automatico?.available){automaticView(r);notice('Revisá los datos y aprobá cuando esté todo bien.');return;}
     if(!manual&&!refreshError&&r.resumen?.available){simpleView(r);notice('Solicitud lista para decidir.');return;}
+    if(!manual&&!closed){selectionView(r);if(refreshError)notice(refreshError,true);return;}
     const pairs = [
       ...(!closed&&!an.odoo?.fichas?.length&&a.nombre_propuesto?[["Nombre en Odoo",a.nombre_propuesto]]:[]),
       [a.datos.documento_tipo || "CUIT", a.cuit],
@@ -235,6 +246,7 @@ ${a.estado === "error_aprobacion" ? '<div class="altas-note error">Operación in
   $("#busqueda").oninput = list;
   $("#estado").onchange = list;
   $('#detalle').onchange=(ev)=>{
+    if(ev.target.id==='elegir-cliente'){chosenCustomer=Number(ev.target.value)||null;task(()=>detail(selected,false,true));return;}
     if(!current?.resumen?.available)return;
     if(ev.target.id==='incluir-cambios')document.querySelectorAll('[data-simple-field]').forEach(x=>x.checked=ev.target.checked);
     const fields=Array.from(document.querySelectorAll('[data-simple-field]')),count=fields.filter(x=>x.checked).length,all=$('#incluir-cambios');
@@ -249,6 +261,7 @@ ${a.estado === "error_aprobacion" ? '<div class="altas-note error">Operación in
     const b = ev.target.closest("button");
     if (!b) return;
     task(async () => {
+      if(b.dataset.action==='gestionar-acceso'){document.dispatchEvent(new CustomEvent('portal-open-access',{detail:current.solicitud.resultado.partner_id}));return;}
       if(b.dataset.action==='generar-enlace'){
         notice('Generando el enlace personal en Odoo…');
         const r=await api('generar_enlace',{id:selected});
@@ -266,7 +279,7 @@ ${a.estado === "error_aprobacion" ? '<div class="altas-note error">Operación in
       if(b.dataset.action==='automatica'){
         const a=current.solicitud;
         notice('Aplicando la aprobación y los cambios mostrados…');
-        try{await api('aprobar',{id:selected,via_automatica:true,revision_solicitud:a.version,revision_cliente:a.analisis.odoo.fichas[0]?.write_date||''});await load();notice('Solicitud aprobada. Se actualizaron los datos necesarios y el acceso quedó habilitado.');}
+        try{await api('aprobar',{id:selected,via_automatica:true,cliente_elegido:chosenCustomer||a.cliente_elegido,revision_solicitud:a.version,revision_cliente:a.analisis.odoo.fichas[0]?.write_date||''});await load();notice('Solicitud aprobada. Se actualizaron los datos necesarios y el acceso quedó habilitado.');}
         catch(err){await detail(selected,false,true);throw err;}
         return;
       }

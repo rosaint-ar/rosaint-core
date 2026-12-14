@@ -30,7 +30,7 @@ const MENU = [
   // Portal profesional (rosaint.odoo.com): cómo lo usan los clientes y quién pide acceso
   { type: 'group', label: 'Portal profesional' },
   { type: 'item', id: 'portal',        label: 'Métricas',          href: 'comercial/portal.html',       status: 'ready' },
-  { type: 'item', id: 'altas-portal',  label: 'Altas de clientes', href: 'comercial/altas-portal.html', status: 'ready' },
+  { type: 'item', id: 'altas-portal',  label: 'Accesos al portal', href: 'comercial/altas-portal.html', status: 'ready' },
 
   // Herramientas propias para Tienda Nube (primero Rosaint; Augusta se suma acá hasta tener su Core).
   { type: 'group', label: 'Tienda Nube' },

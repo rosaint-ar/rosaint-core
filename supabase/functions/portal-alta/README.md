@@ -21,3 +21,13 @@ La consulta ARCA usa el certificado propio del Core («rosaint-core», CUIT 2031
 36 casos aislados sin red real: permisos, documentos, contraseñas, revisión fiscal, cuentas existentes, duplicados, concurrencia y recuperación de aprobaciones parciales. También se comprobó en una transacción revertida el guardado atómico, la conservación de la primera credencial y su eliminación al resolver, sin eliminar el historial. La primera aprobación de un cliente real deberá verificar la entrega del aviso y el acceso con su contraseña; no se crearon clientes ficticios ni se enviaron correos durante las pruebas.
 
 Las tablas de solicitudes, credenciales y caché tienen RLS y acceso reservado al backend. El aviso de asesoría «RLS sin políticas» es deliberado: no se admite acceso directo de `anon` ni `authenticated`.
+
+## Gestión simplificada · 14/12/2026
+
+Core ofrece Solicitudes (una aprobación con los cambios visibles) y Clientes y accesos (buscar, guardar correo/habilitar y generar enlace nativo de contraseña para compartir). Las rutas administrativas mantienen la misma lista de autorizados. Nunca se muestran ni generan contraseñas en Core. El enlace no envía un correo ni cambia la contraseña actual.
+
+En altas nuevas se admite la condición fiscal declarada con aprobación humana; no se exige una constancia como paso obligatorio. No se modifica la integración ARCA. En fichas existentes se conservan documento, condición fiscal e historial. La contraseña vigente elegida en la solicitud sí se aplica al aprobar, también a un usuario existente; esto reemplaza la descripción histórica de conservación de contraseña de arriba.
+
+Si hay varias fichas coincidentes, el aprobador elige la vigente. Sólo se recupera un usuario archivado de una ficha también archivada cuando coincide el teléfono, la vigente coincide por documento y no hay documentos contradictorios. No se fusionan ni borran fichas. Las cuentas internas, correos de otro titular y revisiones desactualizadas siguen bloqueados.
+
+Pruebas: `node --experimental-transform-types tests/portal-alta.test.mjs`, `tests/access-management.test.mjs` y `tests/access-link.test.mjs`. Las mutaciones se prueban con dobles locales sin crear clientes ni enviar correos reales.

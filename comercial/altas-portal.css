@@ -3,6 +3,12 @@
   margin: auto;
   padding: 28px;
 }
+.access-tabs{display:flex;gap:8px;margin:0 0 22px;padding-bottom:14px;border-bottom:1px solid var(--r-li)}
+.access-search{display:flex;align-items:end;gap:12px;margin:20px 0 10px}.access-search label{flex:1}.access-search button{flex-shrink:0}
+#access-edit{margin-top:20px}#access-detail .alta-match{margin-top:16px}#access-detail .alta-panel h2{font-size:22px}
+#clientes-panel[aria-busy="true"]{cursor:progress}#clientes-panel[aria-busy="true"] button{pointer-events:none}
+.altas-wrap [hidden]{display:none!important}
+@media(max-width:600px){.access-search{flex-wrap:wrap}.access-search label{flex-basis:100%}.access-tabs{flex-wrap:wrap}}
 .altas-head {
   display: flex;
   justify-content: space-between;

@@ -4,6 +4,8 @@ import {simpleApprovalSummary} from './approval-simple.ts';
 import {automaticApprovalSummary} from './approval-automatic.ts';
 import {accessCreationError} from './access-error.ts';
 import {accessLink} from './access-link.ts';
+import {selectCustomer} from './customer-selection.ts';
+import {searchAccess,accessDetail,manageAccess,AccessError} from './access-management.ts';
 // Rosaint · alta pública y aprobación interna. No hay autoaprobación.
 import { admin, kw, lookupLogin, diagnostic, SB, SERVICE, OD, COMPANY } from "./odoo.ts";
 import { consultarArca, diagnosticoArca } from "./arca.ts";
@@ -238,7 +240,7 @@ async function look(d: any) {
   });
   const globalLogin=await lookupLogin(d.email);
   const uniqueUsers=new Map([...users,...globalLogin].map((u:any)=>[u.id,u]));
-  return { fichas: partners, usuarios: Array.from(uniqueUsers.values()) };
+  return { email:d.email, fichas: partners, usuarios: Array.from(uniqueUsers.values()) };
 }
 async function analyze(d: any) {
   const odoo = await look(d);
@@ -311,8 +313,8 @@ async function plan(a: any, b: any) {
     throw new Failure("La solicitud ya fue resuelta o está en proceso.", 409);
   let automaticOdoo:any=null,automaticOptions:any=null;
   if(b.via_automatica===true){
-    automaticOdoo=await look(a.datos);
-    const summary=automaticApprovalSummary({...a,analisis:{...a.analisis,odoo:automaticOdoo}});
+    automaticOdoo=selectCustomer(await look(a.datos),a.aprobacion?.cliente_elegido||b.cliente_elegido);
+    const summary=automaticApprovalSummary({...a,cliente_elegido:a.aprobacion?.cliente_elegido||b.cliente_elegido,analisis:{...a.analisis,odoo:automaticOdoo}});
     if(!summary.available)throw new Failure('Necesitamos revisar este caso: '+summary.reason,409);
     if(a.aprobacion){b={...b,...a.aprobacion};}
     else {
@@ -323,7 +325,7 @@ async function plan(a: any, b: any) {
       b={...b,lista_id:automaticOptions.listas.some((x:any)=>x.id===p?.property_product_pricelist?.[0])?p.property_product_pricelist[0]:32,
         comercial_id:automaticOptions.comerciales.some((x:any)=>x.id===p?.user_id?.[0])?p.user_id[0]:automaticOptions.comerciales.find((x:any)=>x.id===2)?.id,
         responsabilidad_id:summary.fiscal_id,identidad_verificada:true,fiscal_verificado:true,
-        reemplazar:summary.access_change,actualizar_condiciones:false,documento_revisado:false,
+        reemplazar:summary.access_change,actualizar_condiciones:false,documento_revisado:!!b.cliente_elegido,
         datos_actualizar:summary.changes.map((c:any)=>c.field),revision_cliente:p?.write_date||'',
         revision:'Aprobación del equipo desde el resumen automático. '+summary.reason+' Aplicar diferencias mostradas, conservar datos vacíos, historial y condiciones existentes.'};
     }
@@ -336,6 +338,7 @@ async function plan(a: any, b: any) {
     reemplazar: b.reemplazar === true,
     revision: String(b.revision || "").trim(),
     responsabilidad_id: Number(b.responsabilidad_id || 0),
+    ...(b.cliente_elegido?{cliente_elegido:Number(b.cliente_elegido)}:{}),
     ...(b.datos_actualizar!==undefined||b.actualizar_condiciones!==undefined?{datos_actualizar:chosenFields(b.datos_actualizar),revision_cliente:String(b.revision_cliente||''),actualizar_condiciones:b.actualizar_condiciones===true,documento_revisado:b.documento_revisado===true}:{}),
   };
   if (
@@ -365,14 +368,14 @@ async function plan(a: any, b: any) {
   const partner = o.fichas[0];
   if(partner&&!partner.documento_coincide&&b.documento_revisado!==true)throw new Failure('El documento declarado no coincide con la ficha existente. Verificá que se trate de la misma persona antes de vincular el acceso.');
   const consumer=a.datos.condicion_iva==='CF';
-  if(consumer && opts.responsabilidad_id!==5)throw new Failure('Confirmá Consumidor final en la condición IVA.');
-  if(!consumer && opts.responsabilidad_id===5)throw new Failure('La solicitud no fue declarada como consumidor final. Revisá la identidad fiscal.');
-  if(!consumer && opts.responsabilidad_id && ![1,4,6].includes(opts.responsabilidad_id))throw new Failure('Condición IVA no permitida.');
+  if(!partner&&consumer && opts.responsabilidad_id!==5)throw new Failure('Confirmá Consumidor final en la condición IVA.');
+  if(!partner&&!consumer && opts.responsabilidad_id===5)throw new Failure('La solicitud no fue declarada como consumidor final. Revisá la identidad fiscal.');
+  if(!partner && !consumer && opts.responsabilidad_id && ![1,4,6].includes(opts.responsabilidad_id))throw new Failure('Condición IVA no permitida.');
   const fiscal=a.analisis?.arca;
-  if(!consumer && opts.responsabilidad_id && fiscal?.iva && FISCAL[fiscal.iva]!==opts.responsabilidad_id && !a.archivos.length)
+  if(!partner&&b.via_automatica!==true&&!consumer && opts.responsabilidad_id && fiscal?.iva && FISCAL[fiscal.iva]!==opts.responsabilidad_id && !a.archivos.length)
     throw new Failure('La condición elegida difiere de ARCA. Adjuntá la constancia y registrá la revisión.');
   if (
-    !consumer && !partner &&
+    b.via_automatica!==true && !consumer && !partner &&
     !a.resultado?.partner_id &&
     (!a.analisis?.arca?.ok || !a.analisis?.arca?.existe || a.analisis?.arca?.sin_constancia || a.analisis?.arca?.estado !== 'ACTIVO' ||
       !["RI", "MONO", "EXENTO"].includes(a.analisis?.arca?.iva)) &&
@@ -482,7 +485,7 @@ async function approve(a: any, b: any, actor: string) {
     }
     if (!pid) {
       const fiscal = a.analisis?.arca;
-      const resp = a.datos.condicion_iva==='CF' ? 5 :
+      const resp = b.via_automatica===true ? p.opciones.responsabilidad_id : a.datos.condicion_iva==='CF' ? 5 :
         [1,4,6].includes(p.opciones.responsabilidad_id) && a.archivos.length ? p.opciones.responsabilidad_id :
         fiscal?.iva === "RI"
           ? 1
@@ -588,6 +591,12 @@ async function approve(a: any, b: any, actor: string) {
       await save();
     }
     let u = p.usuario;
+    if(u?.recuperar_desde){
+      const [live]=await kw('res.users','read',[[u.id]],{fields:['partner_id','active','share','groups_id'],context:{active_test:false}});
+      if(!live?.share||!live.groups_id?.includes(10)||live.active||![u.recuperar_desde,pid].includes(live.partner_id?.[0]))throw new Failure('El acceso archivado cambió. Actualizá antes de recuperarlo.');
+      if(live.partner_id[0]!==pid)await kw('res.users','write',[[u.id],{partner_id:pid}],{context:{no_reset_password:true}});
+      r.acceso_recuperado_desde=u.recuperar_desde;await save();
+    }
     if (!u) {
       const found = await kw(
         "res.users",
@@ -812,6 +821,9 @@ async function handle(req: Request, b: any) {
     return { recibida: true };
   }
   const actor = await admin(req);
+  if(b.accion==='accesos_buscar')return searchAccess(b.busqueda);
+  if(b.accion==='acceso_detalle')return accessDetail(b.partner_id);
+  if(['acceso_guardar','acceso_enlace'].includes(b.accion))return manageAccess(b,actor);
   if (b.accion === "instalar") return install();
   if (b.accion === "diagnostico") return diagnostic();
   if (b.accion === "diagnostico_arca") return diagnosticoArca();
@@ -831,15 +843,19 @@ async function handle(req: Request, b: any) {
     if(!b.ensayo)await event(a.id,actor,'enlace_acceso_generado',{user_id:link.usuario_id,horas:link.horas});
     return link;
   }
-  if (b.accion === "detalle")
+  if (b.accion === "detalle") {
+    const selectedId=a.aprobacion?.cliente_elegido||b.cliente_elegido;
+    const displayed=selectedId?{...a,cliente_elegido:selectedId,analisis:{...a.analisis,odoo:selectCustomer(a.analisis?.odoo,selectedId)}}:a;
     return {
-      solicitud: {...a,nombre_propuesto:tipoOracion(a.datos.razon)},
-      resumen: simpleApprovalSummary(a),
-      resumen_automatico: automaticApprovalSummary(a),
+      solicitud: {...displayed,nombre_propuesto:tipoOracion(a.datos.razon)},
+      candidatos:a.analisis?.odoo?.fichas||[],
+      resumen: simpleApprovalSummary(displayed),
+      resumen_automatico: automaticApprovalSummary(displayed),
       eventos: await db(
         "portal_altas_eventos?alta_id=eq." + enc(a.id) + "&order=creada.asc",
       ),
     };
+  }
   if (b.accion === "reanalizar") return { solicitud: await review(a, actor) };
   if(b.accion==='revisar_odoo'){
     if(!['recibida','revisar'].includes(a.estado))throw new Failure('La solicitud no admite una nueva revisión.',409);
@@ -998,13 +1014,13 @@ export async function handler(req: Request) {
     return new Response(JSON.stringify({ ok: true, ...result }), { headers });
   } catch (e) {
     const auth = ["AUTH", "FORBIDDEN"].includes(e.message);
-    const status = auth ? 403 : e instanceof Failure ? e.status : 503;
+    const status = auth ? 403 : e instanceof Failure ? e.status : e instanceof AccessError ? 409 : 503;
     return new Response(
       JSON.stringify({
         ok: false,
         error: auth
           ? "Iniciá sesión con una cuenta autorizada."
-          : e instanceof Failure
+          : e instanceof Failure || e instanceof AccessError
             ? e.message
             : "No se pudo completar la operación. Consultá el estado en Core.",
       }),
