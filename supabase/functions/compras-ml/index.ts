@@ -43,6 +43,9 @@ const CATS: Record<string, { code: string; account: number; label: string }> = {
   envases_anulada: { code: "", account: 932, label: "Envases (1.1.6.01.015), sin stock: factura anulada por NC" },
   // hosting, dominios y abonos de software (16-nov-2026): sin producto, el texto va en linea_nombre
   software:    { code: "", account: 783, label: "Software y suscripciones (5.3.1.01.090)" },
+  // nota de débito del proveedor por diferencia de cambio (factura en USD pagada a otra cotización): a Diferencias de
+  // cambio (741) con su IVA; después se compensa con compensar_dif_cambio (receta ND Quetzal ago-2026)
+  dif_cambio:  { code: "", account: 741, label: "Diferencias de cambio (4.2.1.01.020)" },
 };
 // diarios de pago: Mercado Pago (también tarjeta, como puente) o Efectivo
 const PAGO_DIARIO: Record<string, { journal: number; pml: number; nombre: string }> = { mp: { journal: J_MP, pml: PML_MP_OUT, nombre: "Mercado Pago" }, efectivo: { journal: 38, pml: 19, nombre: "Efectivo" }, internos: { journal: 55, pml: 28, nombre: "Pagos internos" }, santander: { journal: 54, pml: 26, nombre: "Banco Santander" } };
@@ -51,6 +54,8 @@ const DOC: Record<string, { id: number; nc: boolean; letra: string; pref: string
   "6": { id: 6, nc: false, letra: "B", pref: "FA-B" }, "8": { id: 8, nc: true, letra: "B", pref: "NC-B" },
   "11": { id: 11, nc: false, letra: "C", pref: "FA-C" }, "13": { id: 13, nc: true, letra: "C", pref: "NC-C" },
   "64": { id: 45, nc: false, letra: "B", pref: "LI-B" }, // liquidación B (ej. comisión del banco)
+  "2": { id: 2, nc: false, letra: "A", pref: "ND-A" },   // nota de débito A (ej. diferencia de cambio)
+  "81": { id: 56, nc: false, letra: "A", pref: "TF-A" }, // tique factura A (combustible)
 };
 type Rec = Record<string, any>;
 const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -112,7 +117,7 @@ const ACENTOS: Record<string, string> = {
   dean: "Deán", cordoba: "Córdoba", tucuman: "Tucumán", neuquen: "Neuquén", constitucion: "Constitución", belgrano: "Belgrano", rios: "Ríos",
   sarmiento: "Sarmiento", moron: "Morón", ituzaingo: "Ituzaingó",
   // marcas con mayúsculas propias
-  eyg: "EyG", fravega: "Frávega", parana: "Paraná", mejia: "Mejía",
+  eyg: "EyG", fravega: "Frávega", parana: "Paraná", mejia: "Mejía", pinturerias: "Pinturerías",
 };
 const SOCIEDAD: [RegExp, string][] = [
   [/\bSOCIEDAD ANONIMA COMERCIAL E INDUSTRIAL\b/g, "S.A.C.I."], [/\bSOCIEDAD ANONIMA\b/g, "S.A."],
@@ -1100,6 +1105,32 @@ async function reconciliarCon(moveId: number, contra: number[]) {
   if (!lp.reconciled && vivas.length) await ex("account.move.line", "reconcile", [[lp.id, ...vivas]]);
 }
 
+// compensar_dif_cambio {comprobante, dry_run} — la ND de un proveedor por la diferencia de cambio ya está registrada
+// como pérdida por Odoo (asiento CAMBI automático al pagar la factura en USD). Para no duplicar el gasto ni dejar una
+// deuda que ya se pagó: asiento en el diario de diferencias de cambio por el total de la ND (Debe Proveedores / Haber
+// Diferencias de cambio), conciliado con la ND. Queda: IVA de la ND como crédito, proveedor en cero.
+async function compensarDifCambio(body: Rec) {
+  const m = (await ex("account.move", "search_read", [[["name", "=", String(body.comprobante || "")], ["company_id", "=", C], ["move_type", "=", "in_invoice"], ["state", "=", "posted"]]], { fields: ["id", "name", "partner_id", "date", "amount_residual", "amount_total"] }) as Rec[])[0];
+  if (!m) return { ok: false, error: "No encuentro " + body.comprobante };
+  if (!/^ND-/.test(m.name)) return { ok: false, error: "Solo notas de débito" };
+  if (!m.amount_residual) return { ok: true, ya_compensada: true };
+  const lp0 = await lineaPagar(m.id);
+  const lp = { ...lp0, account_id: (await ex("account.move.line", "read", [[lp0.id], ["account_id"]]) as Rec[])[0].account_id };
+  // 741 = 4.2.1.01.020 Diferencias de cambio (en Odoo 19 la búsqueda por código no siempre la encuentra)
+  const cuenta = (await cuentaId("4.2.1.01.020")) || 741;
+  const plan = { nd: m.name, proveedor: m.partner_id[1], importe: m.amount_residual, fecha: m.date, asiento: "Debe Proveedores / Haber 4.2.1.01.020 Diferencias de cambio (diario de diferencias de cambio)" };
+  if (body.dry_run) return { ok: true, dry_run: true, plan };
+  const imp = r2(m.amount_residual), nm = `Compensa ${m.name}: la diferencia de cambio ya está registrada al pagar la factura en USD`;
+  const id = await ex("account.move", "create", [{ move_type: "entry", journal_id: 35, date: m.date, ref: `COMPENSA ${m.name}`, company_id: C, line_ids: [
+    [0, 0, { account_id: m2o(lp.account_id), partner_id: m2o(m.partner_id), name: nm, debit: imp, credit: 0 }],
+    [0, 0, { account_id: cuenta, name: nm, debit: 0, credit: imp, tax_ids: [[6, 0, []]], tax_tag_ids: [[6, 0, []]] }] ] }]) as number;
+  await ex("account.move", "action_post", [[id]]);
+  const nl = (await ex("account.move.line", "search_read", [[["move_id", "=", id], ["account_id", "=", m2o(lp.account_id)]]], { fields: ["id"] }) as Rec[])[0];
+  await ex("account.move.line", "reconcile", [[lp.id, nl.id]]);
+  const fin = (await ex("account.move", "read", [[m.id], ["name", "amount_residual", "payment_state"]]) as Rec[])[0];
+  return { ok: fin.amount_residual === 0, plan, asiento: (await ex("account.move", "read", [[id], ["name"]]) as Rec[])[0].name, comprobante: fin };
+}
+
 // renumerar {comprobante, numero, dry_run} — corrige el número (punto de venta / número) de un comprobante de proveedor
 // mal tipeado, contra ARCA. No toca importes: desconcilia, borrador, cambia número y nombre, publica, vuelve a conciliar.
 async function renumerar(body: Rec) {
@@ -1270,6 +1301,7 @@ _servirConGuardia(async (req: Request) => {
     else if (modo === "anular_asiento") out = await anularAsiento(body);
     else if (modo === "renumerar") out = await renumerar(body);
     else if (modo === "reemplazar_por_factura") out = await reemplazarPorFactura(sb, body);
+    else if (modo === "compensar_dif_cambio") out = await compensarDifCambio(body);
     else if (modo === "corregir_arca") out = await corregirArca(body);
     else if (modo === "padron") {
       // propuesta (NO escribe): nombre con el formato de Diego + domicilio fiscal, contra lo que hay hoy en Odoo
