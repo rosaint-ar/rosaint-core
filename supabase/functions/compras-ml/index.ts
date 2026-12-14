@@ -1134,11 +1134,16 @@ async function compensarDifCambio(body: Rec) {
 // renumerar {comprobante, numero, dry_run} — corrige el número (punto de venta / número) de un comprobante de proveedor
 // mal tipeado, contra ARCA. No toca importes: desconcilia, borrador, cambia número y nombre, publica, vuelve a conciliar.
 async function renumerar(body: Rec) {
-  const m = (await ex("account.move", "search_read", [[["name", "=", String(body.comprobante || "")], ["company_id", "=", C], ["move_type", "in", ["in_invoice", "in_refund"]], ["state", "=", "posted"]]], { fields: ["id", "name", "partner_id", "amount_total", "amount_tax", "date"] }) as Rec[])[0];
+  // también corrige el TIPO (tipo = código AFIP, ej. "81" para tique factura A cargado como factura A)
+  const m = (await ex("account.move", "search_read", [[["name", "=", String(body.comprobante || "")], ["company_id", "=", C], ["move_type", "in", ["in_invoice", "in_refund"]], ["state", "=", "posted"]]], { fields: ["id", "name", "partner_id", "amount_total", "amount_tax", "date", "l10n_latam_document_type_id", "l10n_latam_document_number"] }) as Rec[])[0];
   if (!m) return { ok: false, error: "No encuentro " + body.comprobante };
-  const numero = String(body.numero || "");
+  const numero = String(body.numero || m.l10n_latam_document_number || String(m.name).split(" ")[1] || "");
   if (!/^\d{5}-\d{8}$/.test(numero)) return { ok: false, error: "Número con formato PPPPP-NNNNNNNN" };
-  const nuevo = `${String(m.name).split(" ")[0]} ${numero}`;
+  const tipo = body.tipo ? DOC[String(body.tipo)] : null;
+  if (body.tipo && !tipo) return { ok: false, error: "Tipo de comprobante desconocido: " + body.tipo };
+  if (tipo && tipo.nc !== (String(m.name).startsWith("NC"))) return { ok: false, error: "No se puede pasar de factura a NC ni al revés" };
+  const nuevo = `${tipo ? tipo.pref : String(m.name).split(" ")[0]} ${numero}`;
+  if (nuevo === m.name) return { ok: true, ya_igual: true };
   const ya = await ex("account.move", "search_count", [[["name", "=", nuevo], ["partner_id", "=", m2o(m.partner_id)], ["state", "!=", "cancel"]]]) as number;
   if (ya) return { ok: false, error: `Ya existe ${nuevo} para ${m.partner_id[1]}` };
   const plan = { comprobante: m.name, nuevo, proveedor: m.partner_id[1], total: m.amount_total };
@@ -1146,7 +1151,14 @@ async function renumerar(body: Rec) {
   const { lp, contra } = await contraDe(m.id);
   if (contra.length) await ex("account.move.line", "remove_move_reconcile", [[lp.id]]);
   await ex("account.move", "button_draft", [[m.id]]);
-  await ex("account.move", "write", [[m.id], { l10n_latam_document_number: numero, name: nuevo }]);
+  await ex("account.move", "write", [[m.id], { ...(tipo ? { l10n_latam_document_type_id: tipo.id } : {}), l10n_latam_document_number: numero, name: nuevo }]);
+  // en borrador Odoo puede recalcular impuestos: si algo cambió, vuelve a como estaba antes de publicar
+  const b = (await ex("account.move", "read", [[m.id], ["amount_total", "amount_tax"]]) as Rec[])[0];
+  if (b.amount_total !== m.amount_total || b.amount_tax !== m.amount_tax) {
+    await ex("account.move", "write", [[m.id], { l10n_latam_document_type_id: m2o(m.l10n_latam_document_type_id), l10n_latam_document_number: m.l10n_latam_document_number, name: m.name }]);
+    await ex("account.move", "action_post", [[m.id]]); await reconciliarCon(m.id, contra);
+    return { ok: false, error: `${m.name}: al pasar a borrador Odoo cambió los importes (${b.amount_total}/${b.amount_tax}); quedó como estaba` };
+  }
   await ex("account.move", "action_post", [[m.id]]);
   await reconciliarCon(m.id, contra);
   const fin = (await ex("account.move", "read", [[m.id], ["name", "amount_total", "amount_tax", "amount_residual", "payment_state"]]) as Rec[])[0];
