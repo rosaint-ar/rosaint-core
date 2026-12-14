@@ -4,28 +4,30 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="app-root" content="../" />
-    <title>Altas del portal · Rosaint CORE</title>
+    <title>Accesos al portal · Rosaint CORE</title>
     <link rel="icon" href="../shell/logo.svg" />
     <link rel="stylesheet" href="../shell/shell.css?v=20261104" />
     <link rel="stylesheet" href="../shared/marca/marca.css" />
-    <link rel="stylesheet" href="altas-portal.css?v=20261106enlace" />
+    <link rel="stylesheet" href="altas-portal.css?v=20261214" />
   </head>
-  <body class="marca" data-page="altas-portal" data-title="Altas del portal">
+  <body class="marca" data-page="altas-portal" data-title="Accesos al portal">
     <div id="app-shell"></div>
     <main id="app-content">
       <div class="page-content altas-wrap">
         <header class="altas-head">
           <div>
             <p class="eyebrow">PORTAL PROFESIONAL</p>
-            <h1>Altas de clientes</h1>
+            <h1>Accesos al portal</h1>
             <p>
-              Revisá los cambios y aprobá el acceso desde un solo lugar.
+              Aprobá solicitudes, actualizá correos y resolvé el ingreso del cliente.
             </p>
           </div>
           <button id="recargar" class="btn btn-primary">
             Actualizar bandeja
           </button>
         </header>
+        <nav class="access-tabs" aria-label="Gestión del portal"><button class="btn btn-primary" id="tab-solicitudes" aria-pressed="true">Solicitudes</button><button class="btn" id="tab-clientes" aria-pressed="false">Clientes y accesos</button></nav>
+        <section id="solicitudes-panel">
         <div id="aviso" role="status" aria-live="polite"></div>
         <div class="altas-stats" id="contadores"></div>
         <div class="altas-toolbar">
@@ -54,6 +56,13 @@
             <div class="altas-empty">Elegí una solicitud para revisarla.</div>
           </section>
         </div>
+        </section>
+        <section id="clientes-panel" hidden aria-label="Clientes y accesos">
+          <form id="access-search" class="access-search"><label for="access-query">Buscar cliente<input id="access-query" type="search" placeholder="Nombre, correo o documento" minlength="3" maxlength="100" required></label><button class="btn btn-primary" type="submit">Buscar</button></form>
+          <p class="alta-preserve">También podés gestionar clientes que nunca completaron el formulario de alta.</p>
+          <div id="access-notice" role="status" aria-live="polite"></div>
+          <div class="altas-layout"><section id="access-results" aria-label="Resultados"><div class="altas-empty">Buscá al cliente para gestionar su acceso.</div></section><section id="access-detail" aria-label="Acceso del cliente"></section></div>
+        </section>
       </div>
     </main>
     <dialog id="confirmacion">
@@ -73,6 +82,7 @@
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.95.0/dist/umd/supabase.js"></script>
     <script src="../shared/supabase.js?v=202610061904"></script>
     <script src="../shell/shell.js?v=20261104altas"></script>
-    <script src="altas-portal.js?v=20261111aprobacion"></script>
+    <script src="altas-portal.js?v=20261214"></script>
+    <script src="portal-access-manager.js?v=20261214"></script>
   </body>
 </html>

@@ -25,3 +25,5 @@ reset();peers.push({id:32});await assert.rejects(()=>accessLink(a,false,call));a
 reset();await assert.rejects(()=>accessLink({...a,estado:'recibida'},false,call));assert.equal(calls.length,0);
 reset();html='<a href="https://evil.test/web/reset_password?token=SECRETO">Enlace</a>';await assert.rejects(()=>accessLink(a,false,call),err=>!err.message.includes('SECRETO'));assert.ok(calls.some(c=>c.method==='unlink'));
 console.log('11 casos de enlace: titularidad, portal, compañía, estado, ensayo, sin correo, limpieza y URL segura verificados.');
+
+reset();await accessLink(a,true,call);assert.ok(calls.find(c=>c.model==='res.users'&&c.method==='search_read').args[0].some(d=>d[0]==='active'&&d[2]===true));console.log('Los accesos archivados no impiden generar el enlace del único acceso activo.');

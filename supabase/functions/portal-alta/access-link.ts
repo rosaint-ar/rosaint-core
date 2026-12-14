@@ -9,7 +9,7 @@ export async function accessLink(a:any,dryRun=false,call=kw){
  const [u]=await call('res.users','read',[[uid]],{fields:['id','login','partner_id','active','share','groups_id','company_ids'],context:{active_test:false}});
  const [portal]=await call('ir.model.data','search_read',[[['module','=','base'],['name','=','group_portal']]],{fields:['res_id'],limit:1});
  if(!u?.active||!u.share||!portal?.res_id||!u.groups_id?.includes(portal.res_id)||!u.company_ids?.includes(COMPANY)||u.partner_id?.[0]!==pid||String(u.login).toLowerCase()!==String(a.email).toLowerCase())throw Error('El acceso no coincide con la aprobación o no está habilitado como portal de VELAZQUEZ.');
- const peers=await call('res.users','search_read',[[['partner_id','=',pid]]],{fields:['id'],context:{active_test:false},limit:2});
+ const peers=await call('res.users','search_read',[[['partner_id','=',pid],['active','=',true]]],{fields:['id'],limit:2});
  if(peers.length!==1||peers[0].id!==uid)throw Error('Hay más de un acceso en la ficha. Revisá el cliente antes de generar un enlace.');
  const [ref]=await call('ir.model.data','search_read',[[['module','=','auth_signup'],['name','=','set_password_email']]],{fields:['res_id'],limit:1});
  if(!ref?.res_id)throw Error('No se encontró la plantilla de acceso de Odoo.');
