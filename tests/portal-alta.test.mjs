@@ -137,7 +137,7 @@ await check('No habilitar flujo único con accesos internos, fichas duplicadas o
 await check('Reintento automático conserva cambios aprobados y no repite escrituras',async()=>{autoSetup();failUser=true;assert.equal((await call(autoOptions())).status,409);const r=await call(autoOptions());assert.equal(r.ok,true);assert.equal(partners.length,1);assert.equal(calls.filter(c=>c.model==='res.partner'&&c.method==='write').length,1);});
 console.log('TOTAL FINAL '+n+' pruebas, sin red real.');
 
-const recoverySetup=()=>{quickSetup();partners[0].phone='3415550000';partners.push({...partners[0],id:1480,active:false,name:'Ficha anterior'});users=[{id:58,share:true,active:false,login:datos.email,partner_id:[1480,'Ficha anterior']}];};
+const recoverySetup=()=>{quickSetup();partners[0].phone='3415550000';partners.push({...partners[0],id:1480,active:false,name:'Ficha anterior'});users=[{id:58,share:true,groups_id:[10],active:false,login:datos.email,partner_id:[1480,'Ficha anterior']}];};
 await check('Elegir ficha vigente recupera acceso archivado sin duplicar ni modificar ficha histórica',async()=>{recoverySetup();const historical=structuredClone(partners[1]);const r=await call({...autoOptions(),cliente_elegido:100});assert.equal(r.ok,true);assert.equal(users.length,1);assert.equal(users[0].id,58);assert.equal(users[0].partner_id[0],100);assert.equal(users[0].active,true);assert.deepEqual(partners[1],historical);assert.equal(calls.some(c=>c.model==='res.users'&&c.method==='create'),false);assert.equal(alta.resultado.acceso_recuperado_desde,1480);});
 await check('Seleccionar ficha no permite tomar un acceso activo de otro cliente',async()=>{recoverySetup();users[0].active=true;const r=await call({...autoOptions(),cliente_elegido:100});assert.equal(r.status,409);assert.equal(calls.some(c=>['create','write'].includes(c.method)),false);});
 await check('Ensayo de recuperación explica el plan sin escribir',async()=>{recoverySetup();const r=await call({...autoOptions(),cliente_elegido:100,ensayo:true});assert.equal(r.ok,true);assert.equal(r.plan.usuario.recuperar_desde,1480);assert.equal(calls.some(c=>['create','write'].includes(c.method)),false);});
@@ -145,4 +145,7 @@ await check('Reintentar recuperación tras invitación incierta no duplica ni tr
 console.log('TOTAL FINAL '+n+' pruebas, sin red real.');
 
 await check('La condición fiscal existente se conserva aunque lo declarado sea distinto',async()=>{quickSetup();partners[0].l10n_ar_afip_responsibility_type_id=[5,'Consumidor final'];const before=structuredClone(partners[0]);assert.equal((await call(autoOptions())).ok,true);assert.deepEqual(partners[0].l10n_ar_afip_responsibility_type_id,before.l10n_ar_afip_responsibility_type_id);});
+console.log('TOTAL FINAL '+n+' pruebas, sin red real.');
+
+await check('La recuperación rechaza cuentas compartidas sin perfil portal',async()=>{recoverySetup();users[0].groups_id=[];const r=await call({...autoOptions(),cliente_elegido:100});assert.equal(r.status,409);assert.equal(users[0].partner_id[0],1480);assert.equal(users[0].active,false);});
 console.log('TOTAL FINAL '+n+' pruebas, sin red real.');

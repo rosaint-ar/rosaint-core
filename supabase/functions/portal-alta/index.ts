@@ -592,8 +592,8 @@ async function approve(a: any, b: any, actor: string) {
     }
     let u = p.usuario;
     if(u?.recuperar_desde){
-      const [live]=await kw('res.users','read',[[u.id]],{fields:['partner_id','active','share'],context:{active_test:false}});
-      if(!live?.share||live.active||![u.recuperar_desde,pid].includes(live.partner_id?.[0]))throw new Failure('El acceso archivado cambió. Actualizá antes de recuperarlo.');
+      const [live]=await kw('res.users','read',[[u.id]],{fields:['partner_id','active','share','groups_id'],context:{active_test:false}});
+      if(!live?.share||!live.groups_id?.includes(10)||live.active||![u.recuperar_desde,pid].includes(live.partner_id?.[0]))throw new Failure('El acceso archivado cambió. Actualizá antes de recuperarlo.');
       if(live.partner_id[0]!==pid)await kw('res.users','write',[[u.id],{partner_id:pid}],{context:{no_reset_password:true}});
       r.acceso_recuperado_desde=u.recuperar_desde;await save();
     }
