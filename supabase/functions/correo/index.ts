@@ -152,6 +152,7 @@ Deno.serve(async (req: Request) => {
       return responder({ ok: true, ...(await Auto.promociones(puente, db, { maxLeer: Number(body.max) || 25 })) });
     }
     if (accion === "impuestos_separar") return responder({ ok: true, ...(await Auto.separarImpuestos(puente, db, Number(body.max) || 30)) });
+    if (accion === "por_asunto") return responder({ ok: true, ...(await Auto.porAsunto(puente, Array.isArray(body.origenes) ? (body.origenes as string[]) : undefined, Number(body.dias) || 3, !!body.simular)) });
     if (accion === "por_nombre") return responder({ ok: true, ...(await Auto.porNombre(puente, db, Array.isArray(body.origenes) ? (body.origenes as string[]) : undefined, !!body.simular)) });
     if (accion === "facturas_odoo") {
       const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).map(Number).filter(Boolean) : undefined;
@@ -244,6 +245,13 @@ Deno.serve(async (req: Request) => {
           if (pn.error || Object.keys((pn.movidos as Rec) || {}).length)
             await registrar({ usuario, accion: "por_nombre", ok: !pn.error, error: pn.error ? String(pn.error).slice(0, 500) : null, detalle: pn });
         } catch (e) { autoOut.por_nombre = { error: String((e as Error).message || e) }; }
+        // currículums (asunto con CV / postulación) → carpeta CV
+        try {
+          autoOut.por_asunto = await Auto.porAsunto(puente);
+          const pa = autoOut.por_asunto as Rec;
+          if (pa.error || Object.keys((pa.movidos as Rec) || {}).length)
+            await registrar({ usuario, accion: "por_asunto", ok: !pa.error, error: pa.error ? String(pa.error).slice(0, 500) : null, destino: Auto.CARPETA_CV, detalle: pa });
+        } catch (e) { autoOut.por_asunto = { error: String((e as Error).message || e) }; }
       }
       reglasActivas = await (await db("correo_reglas?select=id,patron,carpeta&activa=eq.true")).json();
       // primero las de una dirección puntual, después las de dominio: así una excepción gana sobre la regla general
@@ -269,7 +277,22 @@ Deno.serve(async (req: Request) => {
       body.adjuntos = lista;
     }
 
-    let out: Rec = await puente(body);
+    // el puente acepta hasta 500 reglas por orden: si hay más, van en tandas (en el mismo orden, así la
+    // dirección puntual sigue ganando a la de dominio y la lista blanca queda al final)
+    let out: Rec;
+    const TANDA = 400;
+    if (accion === "aplicar_reglas" && Array.isArray(body.reglas) && (body.reglas as Rec[]).length > TANDA) {
+      const todas = body.reglas as Rec[], filas: Rec[] = [];
+      let movidos = 0;
+      out = { ok: true };
+      for (let i = 0; i < todas.length; i += TANDA) {
+        const o = await puente({ ...body, reglas: todas.slice(i, i + TANDA) });
+        if (!o.ok) { out = o; break; }
+        filas.push(...((o.reglas as Rec[]) || []));
+        movidos += Number(o.movidos) || 0;
+        out = { ...o, movidos, reglas: filas, tandas: Math.ceil(todas.length / TANDA) };
+      }
+    } else out = await puente(body);
     if (facturasOut) out = { ...out, facturas: facturasOut };
     // después de las reglas: lo que cayó en «Impuestos y organismos» se separa entre Velázquez y RST
     if (accion === "aplicar_reglas" && out.ok && !body.simular) {

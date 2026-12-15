@@ -131,7 +131,12 @@ const NO_DESTINO = new Set(["INBOX.Trash", CARPETA_PROMOS, "INBOX"]);
 const POR_NOMBRE: { nombre: RegExp; carpeta: string }[] = [
   // Diego 17/11: Pura Química es la misma empresa que antes se llamaba Todo Droga
   { nombre: /pura\s*qu[ií]mica|todo\s*droga/i, carpeta: "INBOX.@Proveedores.Pura Química" },
+  // Diego 15/12: DHACAM responde las órdenes de compra como «Ventas - DHACAM S.R.L.»
+  { nombre: /dhacam/i, carpeta: "INBOX.@Proveedores.DHACAM" },
 ];
+// lo que no es de un proveedor y habla de un pedido de venta (S01536, «Ref S01772») es un cliente escribiendo en su pedido
+export const CARPETA_CLIENTES = "INBOX.Clientes";
+const PEDIDO_VENTA = /\bS\d{4,6}\b/;
 
 export async function porNombre(puente: Puente, db: Db, origenes = ["INBOX", "INBOX.spam"], simular = false): Promise<Rec> {
   const movidos: Rec = {};
@@ -143,9 +148,10 @@ export async function porNombre(puente: Puente, db: Db, origenes = ["INBOX", "IN
   for (const origen of origenes) {
     const b = await puente({ accion: "buscar", carpeta: origen, de: "rosaint.odoo.com", limite: 500 });
     if (!b.ok) return { error: `buscar en ${origen}: ${b.error}` };
-    const relay = ((b.correos as Rec[]) || []).filter((m) => RELAY_ODOO.test(String(m.de_email || "")) && String(m.de_nombre || "").trim());
+    // (sin nombre también: puede ser un pedido de venta por el asunto)
+    const relay = ((b.correos as Rec[]) || []).filter((m) => RELAY_ODOO.test(String(m.de_email || "")) && (String(m.de_nombre || "").trim() || PEDIDO_VENTA.test(String(m.asunto || ""))));
     // los nombres que todavía no se buscaron en Odoo
-    const faltan = [...new Set(relay.map((m) => String(m.de_nombre).trim()))].filter((n) => !emailsDe.has(n));
+    const faltan = [...new Set(relay.map((m) => String(m.de_nombre || "").trim()))].filter((n) => n && !emailsDe.has(n));
     for (let i = 0; i < faltan.length; i += 40) {
       const lote = faltan.slice(i, i + 40);
       const lista = lote.map((n) => `"${n.replace(/["\\]/g, "")}"`).join(",");
@@ -155,13 +161,16 @@ export async function porNombre(puente: Puente, db: Db, origenes = ["INBOX", "IN
     }
     const a: Record<string, number[]> = {};
     for (const m of relay) {
-      const nombre = String(m.de_nombre).trim();
+      const nombre = String(m.de_nombre || "").trim();
       let destino: string | null = null;
       for (const email of emailsDe.get(nombre) || []) {
         const r = reglas.find((x) => coincide(email, String(x.patron)));
         if (r) { destino = String(r.carpeta); break; }
       }
       if (!destino) destino = POR_NOMBRE.find((x) => x.nombre.test(nombre))?.carpeta ?? null;
+      if (!destino && PEDIDO_VENTA.test(String(m.asunto || ""))) destino = CARPETA_CLIENTES;
+      // alertas de vencimiento de lotes que manda OdooBot («20071MP261203: Fecha de Alerta Alcanzada»)
+      if (!destino && /fecha de alerta/i.test(String(m.asunto || ""))) destino = "INBOX.Avisos";
       if (destino && destino !== origen) (a[destino] ||= []).push(Number(m.uid));
     }
     for (const [destino, uids] of Object.entries(a)) {
@@ -173,6 +182,27 @@ export async function porNombre(puente: Puente, db: Db, origenes = ["INBOX", "IN
       if (!o.ok) return { error: `mover a ${destino}: ${o.error}` };
       movidos[`${origen} → ${destino.split(".").pop()}`] = uids.length;
     }
+  }
+  return { movidos };
+}
+
+// ---------------- Currículums: por el asunto (cada persona escribe una vez, no sirve una regla por dirección)
+// Mira solo lo de los últimos días en la Bandeja y en Spam; los relays de Odoo los maneja porNombre.
+const ES_CV = /(^|[^a-z])(cv|curr[ií]cul(um|o)?|postulaci[oó]n|presentaci[oó]n espont[aá]nea)([^a-z]|$)/i;
+export const CARPETA_CV = "INBOX.CV";
+
+export async function porAsunto(puente: Puente, origenes = ["INBOX", "INBOX.spam"], dias = 3, simular = false): Promise<Rec> {
+  const movidos: Rec = {};
+  const desde = new Date(Date.now() - dias * 864e5).toISOString().slice(0, 10);
+  for (const origen of origenes) {
+    const b = await puente({ accion: "buscar", carpeta: origen, desde, limite: 500 });
+    if (!b.ok) return { error: `buscar en ${origen}: ${b.error}` };
+    const cv = ((b.correos as Rec[]) || []).filter((m) => !RELAY_ODOO.test(String(m.de_email || "")) && ES_CV.test(String(m.asunto || "").replace(/\*+SPAM\*+/g, "")));
+    if (!cv.length) continue;
+    if (simular) { movidos[`${origen} → CV`] = cv.map((m) => `${m.de_email}: ${m.asunto}`); continue; }
+    const o = await puente({ accion: "mover", carpeta: origen, uids: cv.map((m) => Number(m.uid)), destino: CARPETA_CV });
+    if (!o.ok) return { error: `mover a CV: ${o.error}` };
+    movidos[`${origen} → CV`] = cv.length;
   }
   return { movidos };
 }
