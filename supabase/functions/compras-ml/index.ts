@@ -958,7 +958,10 @@ async function corregirArca(body: Rec) {
   const abs = (xs: Rec[]) => r2(Math.abs(xs.reduce((s, l) => s + l.balance, 0)));
   const O = { neto: abs(prodL), iva: abs(ivaL), otros: abs(otrL), total: abs(payL) };
   const d = { neto: r2(A.neto - O.neto), iva: r2(A.iva - O.iva), otros: r2(A.otros - O.otros), total: r2(A.total - O.total) };
-  if (!d.iva && !d.total) return { ok: true, ya_igual: true, odoo: O, arca: A };
+  // reparto: IVA y total ya iguales, pero el neto y los internos/percepciones difieren en centavos que se compensan
+  // (tique: ARCA o la carga ponen el redondeo en el neto y el comprobante en los internos). Solo con body.reparto.
+  const reparto = !!body.reparto && !d.iva && !d.total && !!d.neto && Math.abs(d.neto + d.otros) < 0.005;
+  if (!d.iva && !d.total && !reparto) return { ok: true, ya_igual: true, odoo: O, arca: A };
   const tope = Math.min(50, Math.max(1, A.total * 0.001));
   for (const k of ["iva", "total"] as const) if (Math.abs(d[k]) > tope) return { ok: false, error: `${m.name}: la diferencia de ${k} ($${d[k]}) no es un redondeo (tope $${r2(tope)}): revisala a mano` };
   if (payL.length !== 1) return { ok: false, error: `${m.name} tiene ${payL.length} vencimientos: corregilo a mano` };
@@ -977,6 +980,12 @@ async function corregirArca(body: Rec) {
       cambios.push({ l: prodL[0], nuevo: r2(Math.abs(prodL[0].balance) + resto), que: "neto" });
     } else return { ok: false, error: `${m.name}: el total difiere en $${d.total} y no se explica por el IVA ni por las percepciones/internos (neto ${d.neto}, otros ${d.otros}): revisalo a mano` };
     resto = 0;
+  }
+  if (reparto) {
+    if (prodL.length !== 1 || !otrL.length) return { ok: false, error: `${m.name}: para repartir hace falta un solo renglón de neto y al menos uno de internos/percepciones` };
+    if (Math.abs(d.neto) > tope) return { ok: false, error: `${m.name}: la diferencia de neto ($${d.neto}) no es un redondeo` };
+    const l = otrL.find((x) => m2o(x.tax_line_id) === 149) || [...otrL].sort((x, y) => Math.abs(y.balance) - Math.abs(x.balance))[0];
+    cambios.push({ l: prodL[0], nuevo: A.neto, que: "neto" }, { l, nuevo: r2(Math.abs(l.balance) + d.otros), que: `${l.tax_line_id[1]}` });
   }
   cambios.push({ l: payL[0], nuevo: A.total, que: "total (proveedor)" });
   // con qué está conciliado (pagos, NC, facturas que revierte). Los asientos automáticos de diferencia de cambio
@@ -1007,7 +1016,7 @@ async function corregirArca(body: Rec) {
     otros: abs(ls2.filter((l) => l.tax_line_id && !TAX_IVA.has(m2o(l.tax_line_id)))), total: abs(ls2.filter((l) => l.display_type === "payment_term")) };
   const debe = r2(ls2.reduce((s, l) => s + l.debit, 0)), haber = r2(ls2.reduce((s, l) => s + l.credit, 0));
   const acIgual = !ext || original.every((o) => { const n = ls2.find((l) => l.id === o.id); return n && Math.abs(n.amount_currency - o.ac) < 0.005; });
-  const okVer = N.iva === A.iva && N.total === A.total && debe === haber && acIgual && ls2.length === ls.length;
+  const okVer = N.iva === A.iva && N.total === A.total && debe === haber && acIgual && ls2.length === ls.length && (!reparto || (N.neto === A.neto && N.otros === A.otros));
   if (!okVer) {
     // vuelve a como estaba
     await escribir(original);
