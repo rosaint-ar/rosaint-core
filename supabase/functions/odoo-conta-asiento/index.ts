@@ -605,7 +605,9 @@ async function personal_a(body: Rec): Promise<Rec> {
 // IVA saldo a pagar 2.1.3.03.020 y ajuste por redondeo 4.2.1.01.030 (diferencias de centavos de facturas en USD).
 const IVA_CTAS = new Set(["2.1.3.03.010", "1.1.4.04.010", "1.1.4.04.020", "1.1.4.04.050", "2.1.3.03.020", "4.2.1.01.030"]);
 const iva_liquidacion = (body: Rec) => liquidacion(body, /^IVA-2026-\d{2}$/, (c) => IVA_CTAS.has(c));
-const iibb_liquidacion = (body: Rec) => liquidacion(body, /^IIBB-CM-2026-\d{2}$/, (c) => c.startsWith("5.4.2.01.") || c.startsWith("1.1.4.02.") || c === "2.1.3.02.010");
+// IIBB-AJ-RET-2026-MM: ajuste de restos viejos en cuentas de retención (lo que una CM03 ya presentada restó sin comprobante
+// en Odoo, o al revés) contra el gasto IIBB de la jurisdicción. 1.º: dic-26, Diego 15/12 «muy chicos y ya presentados».
+const iibb_liquidacion = (body: Rec) => liquidacion(body, /^IIBB-(CM|AJ-RET)-2026-\d{2}$/, (c) => c.startsWith("5.4.2.01.") || c.startsWith("1.1.4.02.") || c === "2.1.3.02.010");
 // Lote "iibb_saf_inicial": saldos a favor de IIBB CM que venían de DDJJ anteriores a la carga en Odoo (VELAZQUEZ
 // arranca en marzo 2026). Santa Fe 25.267,75: la CM03 03/2026 lo resta sin impuesto del mes (sale de las DDJJ
 // 2021–2024). Debe saldo a favor / Haber 3.3.1.01.030 Ajuste de ejercicios anteriores, al 28/02/2026.
