@@ -14,7 +14,8 @@
   const r2 = (x) => Math.round(x * 100) / 100;
   const nombreMes = (mes) => { const [y, m] = mes.split('-').map(Number); return MESES[m - 1] + ' ' + y; };
   const fechaAR = (f) => String(f || '').slice(0, 10).split('-').reverse().join('/');
-  const cuitFmt = (c) => { const d = String(c || '').replace(/\D/g, ''); return d.length === 11 ? d.slice(0, 2) + '-' + d.slice(2, 10) + '-' + d.slice(10) : d; };
+  // admite varios CUIT juntos ("30703088534 / 30715778722" en SIRTAC, cuando retienen Mercado Libre y dLocal)
+  const cuitFmt = (c) => String(c || '').split(/\s*\/\s*/).map(x => { const d = x.replace(/\D/g, ''); return d.length === 11 ? d.slice(0, 2) + '-' + d.slice(2, 10) + '-' + d.slice(10) : d; }).join(' / ');
   const pesos = (v) => '$ ' + v.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   const FIRMA = 'VELAZQUEZ DIEGO MARTIN (CUIT 20-31092413-0)';

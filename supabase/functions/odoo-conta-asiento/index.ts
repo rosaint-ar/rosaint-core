@@ -746,6 +746,9 @@ const RET_SIRCAR: Record<string, { fecha: string; diario: number; regimen: strin
   "2026-07-911": { fecha: "2026-07-31", diario: 42, regimen: "Mercado Libre (SIRCAR)", nota: "SIRCAR comprobante 170039812977, 2,5% s/ 161.424,00 (la CM03 07/2026 ya la descontó)", lineas: [{ cuenta: "1.1.4.02.620", jur: "La Pampa", importe: 4035.60 }] },
   "2026-10-905": { fecha: "2026-10-03", diario: 42, regimen: "Mercado Libre (SIRCAR)", nota: "SIRCAR comprobante 182255869374, 2% s/ 277.566,00", lineas: [{ cuenta: "1.1.4.02.140", jur: "Corrientes", importe: 5551.32 }] },
   "SIRTAC-2026-10": { fecha: "2026-10-31", diario: 42, regimen: "Mercado Libre y Pago Nube/dLocal (SIRTAC)", nota: "listado SIRTAC 202610, monto distribuido 73.932,40 (Mercado Libre 64.436,31 + dLocal 9.496,09)", lineas: [{ cuenta: "1.1.4.02.050", jur: "Buenos Aires", importe: 9226.75 }, { cuenta: "1.1.4.02.110", jur: "Córdoba", importe: 22904.25 }, { cuenta: "1.1.4.02.500", jur: "Chubut", importe: 12065.78 }, { cuenta: "1.1.4.02.170", jur: "Entre Ríos", importe: 170.01 }, { cuenta: "1.1.4.02.530", jur: "Formosa", importe: 88.73 }, { cuenta: "1.1.4.02.620", jur: "La Pampa", importe: 2070.11 }, { cuenta: "1.1.4.02.230", jur: "Mendoza", importe: 5308.31 }, { cuenta: "1.1.4.02.560", jur: "Misiones", importe: 6010.70 }, { cuenta: "1.1.4.02.590", jur: "Neuquén", importe: 3193.88 }, { cuenta: "1.1.4.02.650", jur: "Río Negro", importe: 4110.64 }, { cuenta: "1.1.4.02.320", jur: "San Juan", importe: 2240.15 }, { cuenta: "1.1.4.02.350", jur: "San Luis", importe: 1079.42 }, { cuenta: "1.1.4.02.680", jur: "Santa Cruz", importe: 2565.45 }, { cuenta: "1.1.4.02.710", jur: "Tierra del Fuego", importe: 2898.22 }] },
+  // 15-12-2026 (SIFERE web: SIRCAR 905 y SIRTAC 202611; el SIRTAC de dLocal = certificado de Pago Nube nov 3.739,70)
+  "2026-11-905": { fecha: "2026-11-04", diario: 42, regimen: "Mercado Libre (SIRCAR)", nota: "SIRCAR comprobante 186766578661, 2% s/ 140.105,00", lineas: [{ cuenta: "1.1.4.02.140", jur: "Corrientes", importe: 2802.10 }] },
+  "SIRTAC-2026-11": { fecha: "2026-11-30", diario: 42, regimen: "Mercado Libre y Pago Nube/dLocal (SIRTAC)", nota: "listado SIRTAC 202611, monto distribuido 80.148,90 (Mercado Libre 76.409,20 + dLocal 3.739,70)", lineas: [{ cuenta: "1.1.4.02.050", jur: "Buenos Aires", importe: 10210.93 }, { cuenta: "1.1.4.02.110", jur: "Córdoba", importe: 23034.79 }, { cuenta: "1.1.4.02.500", jur: "Chubut", importe: 13168.49 }, { cuenta: "1.1.4.02.170", jur: "Entre Ríos", importe: 160.33 }, { cuenta: "1.1.4.02.530", jur: "Formosa", importe: 328.62 }, { cuenta: "1.1.4.02.620", jur: "La Pampa", importe: 2380.42 }, { cuenta: "1.1.4.02.230", jur: "Mendoza", importe: 5882.92 }, { cuenta: "1.1.4.02.560", jur: "Misiones", importe: 6099.33 }, { cuenta: "1.1.4.02.590", jur: "Neuquén", importe: 2805.21 }, { cuenta: "1.1.4.02.650", jur: "Río Negro", importe: 5498.20 }, { cuenta: "1.1.4.02.320", jur: "San Juan", importe: 2075.87 }, { cuenta: "1.1.4.02.350", jur: "San Luis", importe: 1290.39 }, { cuenta: "1.1.4.02.680", jur: "Santa Cruz", importe: 2188.09 }, { cuenta: "1.1.4.02.410", jur: "Santiago del Estero", importe: 2757.12 }, { cuenta: "1.1.4.02.710", jur: "Tierra del Fuego", importe: 2268.19 }] },
   "PNCABA-2026-04": { fecha: "2026-04-30", diario: 42, regimen: "Pago Nube/dLocal 30-71577872-2 (AGIP RG 352/2022)", nota: "certificado 38582026007000059760, 2,5% s/ 145.276,89", lineas: [{ cuenta: "1.1.4.02.020", jur: "CABA", importe: 3631.92 }] },
   "PNCABA-2026-05": { fecha: "2026-05-31", diario: 42, regimen: "Pago Nube/dLocal 30-71577872-2 (AGIP RG 352/2022)", nota: "certificado 38582026007000064812, 2,5% s/ 126.140,00", lineas: [{ cuenta: "1.1.4.02.020", jur: "CABA", importe: 3153.50 }] },
   "PNCABA-2026-07": { fecha: "2026-07-31", diario: 42, regimen: "Pago Nube/dLocal 30-71577872-2 (AGIP RG 352/2022)", nota: "certificado 38582026007000074184, 2,5% s/ 54.280,00", lineas: [{ cuenta: "1.1.4.02.020", jur: "CABA", importe: 1357.00 }] },
@@ -1881,6 +1884,66 @@ async function agenda_sync(body: Rec): Promise<Rec> {
   return { ok: true, dry_run: dry, revisados: pend.length, log };
 }
 
+// Lote "textos" (10-dic-2026): Diego pide referencias cortas y formales, sin «galpón» y con «Personal ·» en lo personal.
+// SOLO cambia textos: ref del asiento, etiqueta de renglones y memo de pagos (más el ref y las etiquetas de su asiento).
+// Antes y después compara estado, total, saldo y conciliación: si algo cambia, frena y lo informa.
+async function textos(body: Rec): Promise<Rec> {
+  const dry = !!body.dry_run; const log: Rec[] = [];
+  for (const m of (body.moves || []) as Rec[]) {
+    const id = Number(m.id);
+    const a = (await ex("account.move", "read", [[id], ["name", "ref", "state", "amount_total", "amount_residual", "company_id"]]) as Rec[])[0];
+    if (!a || m2o(a.company_id) !== C) { log.push({ id, error: "no es de la empresa" }); continue; }
+    const lineas = (m.lineas || []) as Rec[];
+    const ls = lineas.length ? await ex("account.move.line", "read", [lineas.map(l => Number(l.id)), ["move_id", "reconciled"]]) as Rec[] : [];
+    if (ls.some(l => m2o(l.move_id) !== id)) { log.push({ id, error: "renglón de otro asiento" }); continue; }
+    if (!dry) {
+      if (m.ref !== undefined && m.ref !== a.ref) await ex("account.move", "write", [[id], { ref: String(m.ref) }]);
+      for (const l of lineas) await ex("account.move.line", "write", [[Number(l.id)], { name: String(l.name) }]);
+    }
+    const d = (await ex("account.move", "read", [[id], ["ref", "state", "amount_total", "amount_residual"]]) as Rec[])[0];
+    const ok = d.state === a.state && r2(d.amount_total as number) === r2(a.amount_total as number) && r2(d.amount_residual as number) === r2(a.amount_residual as number);
+    log.push({ id, name: a.name, antes: a.ref, ref: dry ? m.ref : d.ref, renglones: lineas.length, ok });
+    if (!ok) return { ok: false, error: "cambió un importe o estado en " + a.name, log };
+  }
+  for (const p of (body.pagos || []) as Rec[]) {
+    const id = Number(p.id); const nuevo = String(p.memo);
+    const a = (await ex("account.payment", "read", [[id], ["name", "memo", "state", "amount", "is_reconciled", "company_id", "move_id"]]) as Rec[])[0];
+    if (!a || m2o(a.company_id) !== C) { log.push({ id, error: "no es de la empresa" }); continue; }
+    const viejo = String(a.memo || ""); const mv = m2o(a.move_id) as number;
+    const ls = await ex("account.move.line", "search_read", [[["move_id", "=", mv]]], { fields: ["id", "name", "reconciled", "debit", "credit"] }) as Rec[];
+    if (!dry && viejo !== nuevo) {
+      await ex("account.payment", "write", [[id], { memo: nuevo }]);
+      const mr = (await ex("account.move", "read", [[mv], ["ref"]]) as Rec[])[0];
+      if (mr.ref !== nuevo) await ex("account.move", "write", [[mv], { ref: nuevo }]);
+      for (const l of ls) { const n = String(l.name || ""); if (viejo && n.includes(viejo)) await ex("account.move.line", "write", [[l.id], { name: n.replace(viejo, nuevo) }]); }
+    }
+    const d = (await ex("account.payment", "read", [[id], ["memo", "state", "amount", "is_reconciled"]]) as Rec[])[0];
+    const ls2 = await ex("account.move.line", "search_read", [[["move_id", "=", mv]]], { fields: ["id", "reconciled", "debit", "credit"] }) as Rec[];
+    const igual = ls.every(l => { const x = ls2.find(y => y.id === l.id); return x && x.reconciled === l.reconciled && x.debit === l.debit && x.credit === l.credit; }) && ls2.length === ls.length;
+    const ok = d.state === a.state && r2(d.amount as number) === r2(a.amount as number) && d.is_reconciled === a.is_reconciled && igual;
+    log.push({ id, name: a.name, antes: viejo, memo: dry ? nuevo : d.memo, ok });
+    if (!ok) return { ok: false, error: "cambió un importe o conciliación en " + a.name, log };
+  }
+  return { ok: true, dry_run: dry, log };
+}
+
+// Lote "lote_fechas" (11-dic-2026): lotes recibidos el 3/12 con caducidad corregida a +1 año pero con fecha de retiro,
+// uso y alerta en el día del ingreso: Odoo los da por retirados y los muestra NO DISPONIBLES (colorante azul, Flocare ET 76).
+// Iguala uso/retiro/alerta a la caducidad (la convención de los demás lotes: removal/use/alert_time = 0). Solo lotes de la
+// empresa con caducidad futura.
+async function lote_fechas(body: Rec): Promise<Rec> {
+  const dry = !!body.dry_run; const log: Rec[] = [];
+  const ls = await ex("stock.lot", "read", [((body.lotes || []) as number[]).map(Number), ["name", "company_id", "expiration_date", "use_date", "removal_date", "alert_date"]]) as Rec[];
+  const hoy = new Date().toISOString().slice(0, 19).replace("T", " ");
+  for (const l of ls) {
+    if ((l.company_id && m2o(l.company_id) !== C) || !l.expiration_date || String(l.expiration_date) <= hoy) { log.push({ lote: l.name, error: "no corresponde" }); continue; }
+    const v = { use_date: l.expiration_date, removal_date: l.expiration_date, alert_date: l.expiration_date };
+    if (!dry) await ex("stock.lot", "write", [[l.id], v]);
+    log.push({ lote: l.name, antes: { uso: l.use_date, retiro: l.removal_date, alerta: l.alert_date }, ahora: l.expiration_date });
+  }
+  return { ok: true, dry_run: dry, log };
+}
+
 Deno.serve(async (req: Request) => {
   const h = { "Content-Type": "application/json" };
   const clave = Deno.env.get("CONTROL_CRON_KEY") || "";
@@ -1917,6 +1980,8 @@ Deno.serve(async (req: Request) => {
     if (body.lote === "personales_gpt") return new Response(JSON.stringify(await personales_gpt(body)), { headers: h });
     if (body.lote === "retiro_generico") return new Response(JSON.stringify(await retiro_generico(body)), { headers: h });
     if (body.lote === "quitar_ajenos") return new Response(JSON.stringify(await quitar_ajenos(body)), { headers: h });
+    if (body.lote === "lote_fechas") return new Response(JSON.stringify(await lote_fechas(body)), { headers: h });
+    if (body.lote === "textos") return new Response(JSON.stringify(await textos(body)), { headers: h });
     if (body.lote === "agenda_sync") return new Response(JSON.stringify(await agenda_sync(body)), { headers: h });
     if (body.lote === "retiros_titular") return new Response(JSON.stringify(await retiros_titular(body)), { headers: h });
     if (body.lote === "pago_fecha") return new Response(JSON.stringify(await pago_fecha(body)), { headers: h });
