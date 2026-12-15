@@ -46,6 +46,8 @@ const CATS: Record<string, { code: string; account: number; label: string }> = {
   // nota de débito del proveedor por diferencia de cambio (factura en USD pagada a otra cotización): a Diferencias de
   // cambio (741) con su IVA; después se compensa con compensar_dif_cambio (receta ND Quetzal ago-2026)
   dif_cambio:  { code: "", account: 741, label: "Diferencias de cambio (4.2.1.01.020)" },
+  // intereses de créditos (Mercado Crédito / Merchant Credits de MP, factura A 0042 de MercadoLibre): Intereses por préstamos
+  intereses:   { code: "", account: 817, label: "Intereses por préstamos (5.5.1.01.010)" },
 };
 // diarios de pago: Mercado Pago (también tarjeta, como puente) o Efectivo
 const PAGO_DIARIO: Record<string, { journal: number; pml: number; nombre: string }> = { mp: { journal: J_MP, pml: PML_MP_OUT, nombre: "Mercado Pago" }, efectivo: { journal: 38, pml: 19, nombre: "Efectivo" }, internos: { journal: 55, pml: 28, nombre: "Pagos internos" }, santander: { journal: 54, pml: 26, nombre: "Banco Santander" } };
