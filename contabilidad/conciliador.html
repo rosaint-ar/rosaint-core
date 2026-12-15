@@ -529,9 +529,13 @@ function render() {
   const r = estado;
   const arcaFC = r.arca.filter(x => !x.esNC).length;
   const arcaNC = r.arca.filter(x =>  x.esNC).length;
-  const odooFC = r.odoo.filter(x => !x.es_nc).length;
-  const odooNC = r.odoo.filter(x =>  x.es_nc).length;
-  const difCant = r.arca.length - r.odoo.length;
+  // Del lado Odoo se cuentan solo los comprobantes comparables con ARCA (15-dic-2026): los tickets que ARCA no
+  // muestra y los gastos sin factura (personales, CSC, servicios públicos) se informan aparte y no dan diferencia.
+  const aparte = new Set([...(r.tiques || []), ...(r.sinFiscal || [])]);
+  const odooFis = r.odoo.filter(x => !aparte.has(x));
+  const odooFC = odooFis.filter(x => !x.es_nc).length;
+  const odooNC = odooFis.filter(x =>  x.es_nc).length;
+  const difCant = r.arca.length - odooFis.length;
   const countClass = difCant === 0 ? 'ok' : (Math.abs(difCant) <= 2 ? 'sobra' : 'falta');
   const countIcon = difCant === 0 ? '✓' : (difCant > 0 ? '−' : '+');
   const countMsg = difCant === 0
@@ -540,9 +544,9 @@ function render() {
 
   let h = `<div class="summary">
     <div class="card count ${countClass}">
-      <div class="n">${r.arca.length} <span style="color:var(--muted); font-weight:400;">vs</span> ${r.odoo.length}</div>
+      <div class="n">${r.arca.length} <span style="color:var(--muted); font-weight:400;">vs</span> ${odooFis.length}</div>
       <div class="l">Cantidad ARCA vs Odoo · ${countIcon} ${countMsg}</div>
-      <div class="sub">ARCA: ${arcaFC} FC + ${arcaNC} NC · Odoo: ${odooFC} FC + ${odooNC} NC</div>
+      <div class="sub">ARCA: ${arcaFC} FC + ${arcaNC} NC · Odoo: ${odooFC} FC + ${odooNC} NC${(r.tiques || []).length ? ` · + ${r.tiques.length} ticket(s) que ARCA no muestra` : ''}</div>
     </div>
     <div class="card ok"><div class="n">${r.coinciden}</div><div class="l">Coinciden OK</div></div>
     <div class="card falta"><div class="n">${r.faltan.length}</div><div class="l">Faltan en Odoo</div></div>
@@ -576,16 +580,20 @@ function render() {
   // Las dos clases que nunca están en ARCA: se muestran aparte, informativas (no hace falta revisarlas)
   const tablaInfo = (lista, conIva) => `<table><thead><tr><th>Fecha</th><th>Proveedor</th><th>Comprobante</th>${conIva ? '<th class="num">IVA</th>' : ''}<th class="num">Total</th></tr></thead><tbody>${
     lista.map(o => `<tr class="${o.es_nc?'nc':''}"><td>${esc(o.fecha_factura || '')}</td><td>${esc(o.proveedor)}</td><td class="mono">${esc(o.comprobante)}</td>${conIva ? `<td class="num">${money(o.iva || 0)}</td>` : ''}<td class="num">${money(o.total)}</td></tr>`).join('')}</tbody></table>`;
+  // Tiques (15-dic-2026, Diego): SÍ van al libro de IVA (la contadora los informa); solo no se pueden comparar
+  // porque ARCA no los muestra en Mis Comprobantes. Se suman en «Libro de IVA a informar», debajo del cuadre.
   if ((r.tiques || []).length) {
     const ivaT = r.tiques.reduce((a, o) => a + (o.iva || 0), 0);
-    h += `<div class="group"><h2>Tiques de controlador fiscal <span class="badge">${r.tiques.length}</span></h2>
-      <div class="val-info">Son comprobantes fiscales y van al libro de IVA (IVA ${money(ivaT)}), pero ARCA no informa en Mis Comprobantes los tiques de controlador fiscal: por eso nunca aparecen en el Excel. No es un error y no se cuentan en el cuadre contra ARCA.</div>
+    h += `<div class="group"><h2>Tickets de controlador fiscal que ARCA no muestra <span class="badge">${r.tiques.length}</span></h2>
+      <div class="val-info"><b>Entran en el libro de IVA</b> (IVA ${money(ivaT)}): la contadora los informa. Solo no se comparan contra ARCA porque Mis Comprobantes no los muestra. Están sumados en «Libro de IVA a informar», debajo del cuadre.</div>
       ${tablaInfo(r.tiques, true)}</div>`;
   }
+  // Lo que no es comprobante fiscal (gastos personales, compras sin comprobante, servicios públicos): no va al libro
+  // de IVA ni al cuadre. Una sola línea, con el detalle plegado (15-dic-2026, Diego).
   if ((r.sinFiscal || []).length) {
-    h += `<div class="group"><h2>Sin comprobante fiscal argentino <span class="badge">${r.sinFiscal.length}</span></h2>
-      <div class="val-info">Gastos sin factura electrónica argentina (alquileres a personas, servicios del exterior): no tienen IVA y nunca van a estar en ARCA. No se cuentan en el cuadre.</div>
-      ${tablaInfo(r.sinFiscal, false)}</div>`;
+    const totSF = r.sinFiscal.reduce((a, o) => a + (o.total || 0), 0);
+    h += `<details class="group" style="padding:10px 18px;"><summary style="cursor:pointer;font-size:13px;color:var(--muted);">${r.sinFiscal.length} gasto(s) sin factura (personales, compras sin comprobante, servicios públicos) por ${money(totSF)}: no van al libro de IVA · ver detalle</summary>
+      ${tablaInfo(r.sinFiscal, false)}</details>`;
   }
 
   h += `<div class="group"><h2>En Odoo pero no en ARCA <span class="badge a">${r.sobran.length}</span></h2>`;
@@ -781,9 +789,17 @@ function renderCuadre() {
   if ((r.clasifOtros || []).length) {
     h += `<div class="val-info" style="padding:8px 18px 0;">"Otros tributos" clasificados distinto, con el mismo total e IVA (no es un error, ya descontado del cuadre): ${r.clasifOtros.map(x => `${esc(x.odoo.proveedor || x.arca.denom)} ${esc(x.odoo.comprobante)} — ARCA ${money(x.arca.otros)} / Odoo ${money(x.odoo.percepciones || 0)}`).join(' · ')}. Pasa con el impuesto interno del combustible (ARCA no lo informa en algunos tiques) y con facturas B, que Odoo carga por el total.</div>`;
   }
-  if ((r.tiques || []).length) {
-    const ivaT = r.tiques.reduce((a, o) => a + (o.iva || 0), 0), totT = r.tiques.reduce((a, o) => a + (o.total || 0), 0);
-    h += `<div class="val-info" style="padding:8px 18px 0;">Libro de IVA de Odoo = lo de ARCA + ${r.tiques.length} tique(s) de controlador fiscal que ARCA no informa: IVA ${money(sumOdoo.iva)} + ${money(ivaT)} = <b>${money(z(sumOdoo.iva + ivaT))}</b> · total ${money(sumOdoo.total)} + ${money(totT)} = <b>${money(z(sumOdoo.total + totT))}</b>.</div>`;
+  // Libro de IVA a informar = lo cuadrado contra ARCA + los tickets que ARCA no muestra (la contadora los informa)
+  {
+    const tq = r.tiques || [];
+    const sT = tq.reduce((a, o) => ({ n: a.n + 1, iva: a.iva + (o.iva || 0), otros: a.otros + (o.percepciones || 0), total: a.total + (o.total || 0) }), { n: 0, iva: 0, otros: 0, total: 0 });
+    const ren = (lbl, n, s, fuerte) => `<tr${fuerte ? ' style="font-weight:700;border-top:2px solid var(--border);"' : ''}><td>${lbl}</td><td class="num">${n}</td><td class="num">${money(z(s.iva))}</td><td class="num">${money(z(s.otros))}</td><td class="num">${money(z(s.total))}</td></tr>`;
+    h += `<h2 style="margin-top:18px;">Libro de IVA a informar · ${r.periodo}</h2>
+      <table><thead><tr><th>Concepto</th><th class="num">Cant.</th><th class="num">IVA</th><th class="num">Otros trib.</th><th class="num">Total</th></tr></thead><tbody>
+      ${ren('Comprobantes cuadrados contra ARCA', cantOdooContables, sumOdoo)}
+      ${tq.length ? ren(`Tickets de controlador fiscal que ARCA no muestra: ${tq.map(o => esc(o.proveedor) + ' ' + esc(o.comprobante)).join(' · ')}`, sT.n, sT) : ''}
+      ${ren('Libro de IVA compras (ARCA + tickets)', cantOdooContables + sT.n, { iva: sumOdoo.iva + sT.iva, otros: sumOdoo.otros + sT.otros, total: sumOdoo.total + sT.total }, true)}
+      </tbody></table>`;
   }
   const difSinResolver = (r.difs || []).filter((d,i) => !r.validadas.has('d'+i)).length;
 
