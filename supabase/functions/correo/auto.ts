@@ -138,6 +138,32 @@ const POR_NOMBRE: { nombre: RegExp; carpeta: string }[] = [
 export const CARPETA_CLIENTES = "INBOX.Clientes";
 const PEDIDO_VENTA = /\bS\d{4,6}\b/;
 
+// busca en odoo_contactos los nombres de los reenvíos que todavía no se buscaron (nombre → emails)
+async function nombresOdoo(db: Db, relay: Rec[], emailsDe: Map<string, string[]>) {
+  const faltan = [...new Set(relay.map((m) => String(m.de_nombre || "").trim()))].filter((n) => n && !emailsDe.has(n));
+  for (let i = 0; i < faltan.length; i += 40) {
+    const lote = faltan.slice(i, i + 40);
+    const lista = lote.map((n) => `"${n.replace(/["\\]/g, "")}"`).join(",");
+    const filas: Rec[] = await (await db(`odoo_contactos?select=nombre,email&email=not.is.null&nombre=in.(${encodeURIComponent(lista)})`)).json();
+    for (const n of lote) emailsDe.set(n, []);
+    for (const f of Array.isArray(filas) ? filas : []) emailsDe.get(String(f.nombre))?.push(String(f.email).toLowerCase().trim());
+  }
+}
+// a qué carpeta va un reenvío de Odoo (null = no se sabe, queda donde está)
+function destinoRelay(m: Rec, emailsDe: Map<string, string[]>, reglas: Rec[]): string | null {
+  const nombre = String(m.de_nombre || "").trim(), asunto = String(m.asunto || "");
+  for (const email of emailsDe.get(nombre) || []) {
+    const r = reglas.find((x) => coincide(email, String(x.patron)));
+    if (r) return String(r.carpeta);
+  }
+  const p = POR_NOMBRE.find((x) => x.nombre.test(nombre));
+  if (p) return p.carpeta;
+  if (PEDIDO_VENTA.test(asunto)) return CARPETA_CLIENTES;
+  // alertas de vencimiento de lotes que manda OdooBot («20071MP261203: Fecha de Alerta Alcanzada»)
+  if (/fecha de alerta/i.test(asunto)) return "INBOX.Avisos";
+  return null;
+}
+
 export async function porNombre(puente: Puente, db: Db, origenes = ["INBOX", "INBOX.spam"], simular = false): Promise<Rec> {
   const movidos: Rec = {};
   const reglas: Rec[] = (await (await db("correo_reglas?select=patron,carpeta&activa=eq.true")).json())
@@ -150,27 +176,10 @@ export async function porNombre(puente: Puente, db: Db, origenes = ["INBOX", "IN
     if (!b.ok) return { error: `buscar en ${origen}: ${b.error}` };
     // (sin nombre también: puede ser un pedido de venta por el asunto)
     const relay = ((b.correos as Rec[]) || []).filter((m) => RELAY_ODOO.test(String(m.de_email || "")) && (String(m.de_nombre || "").trim() || PEDIDO_VENTA.test(String(m.asunto || ""))));
-    // los nombres que todavía no se buscaron en Odoo
-    const faltan = [...new Set(relay.map((m) => String(m.de_nombre || "").trim()))].filter((n) => n && !emailsDe.has(n));
-    for (let i = 0; i < faltan.length; i += 40) {
-      const lote = faltan.slice(i, i + 40);
-      const lista = lote.map((n) => `"${n.replace(/["\\]/g, "")}"`).join(",");
-      const filas: Rec[] = await (await db(`odoo_contactos?select=nombre,email&email=not.is.null&nombre=in.(${encodeURIComponent(lista)})`)).json();
-      for (const n of lote) emailsDe.set(n, []);
-      for (const f of Array.isArray(filas) ? filas : []) emailsDe.get(String(f.nombre))?.push(String(f.email).toLowerCase().trim());
-    }
+    await nombresOdoo(db, relay, emailsDe);
     const a: Record<string, number[]> = {};
     for (const m of relay) {
-      const nombre = String(m.de_nombre || "").trim();
-      let destino: string | null = null;
-      for (const email of emailsDe.get(nombre) || []) {
-        const r = reglas.find((x) => coincide(email, String(x.patron)));
-        if (r) { destino = String(r.carpeta); break; }
-      }
-      if (!destino) destino = POR_NOMBRE.find((x) => x.nombre.test(nombre))?.carpeta ?? null;
-      if (!destino && PEDIDO_VENTA.test(String(m.asunto || ""))) destino = CARPETA_CLIENTES;
-      // alertas de vencimiento de lotes que manda OdooBot («20071MP261203: Fecha de Alerta Alcanzada»)
-      if (!destino && /fecha de alerta/i.test(String(m.asunto || ""))) destino = "INBOX.Avisos";
+      const destino = destinoRelay(m, emailsDe, reglas);
       if (destino && destino !== origen) (a[destino] ||= []).push(Number(m.uid));
     }
     for (const [destino, uids] of Object.entries(a)) {
@@ -205,6 +214,73 @@ export async function porAsunto(puente: Puente, origenes = ["INBOX", "INBOX.spam
     movidos[`${origen} → CV`] = cv.length;
   }
   return { movidos };
+}
+
+// ---------------- Ordenar AL LEER (Diego 15/12: «cuando es nuevo que entre a la bandeja general y cuando lo
+// leo ahí recién que se mueva; entre tantas carpetas se me puede pasar alguno»)
+// Reemplaza en el cron a las reglas del puente + porNombre + porAsunto: trae la Bandeja y Spam una sola vez
+// y decide cada correo con lo mismo de siempre (reenvío de Odoo → porNombre; si no, reglas y lista blanca en
+// orden; si no, CV por el asunto). Lo que todavía NO se leyó se queda en la Bandeja (y si está en Spam, se
+// rescata a la Bandeja); se mueve a su carpeta en la primera pasada después de leerlo (≤10 min).
+// Excepción: lo que va a AL_TOQUE (Papelera, Promociones, Avisos ≈12 por día de ML/TN/HubSpot) se mueve enseguida.
+export const AL_TOQUE = new Set(["INBOX.Trash", CARPETA_PROMOS, "INBOX.Avisos"]);
+
+async function todosLosCorreos(puente: Puente, carpeta: string): Promise<Rec[]> {
+  const out: Rec[] = [];
+  for (let pagina = 1; pagina <= 20; pagina++) {
+    const b = await puente({ accion: "buscar", carpeta, limite: 500, pagina });
+    if (!b.ok) throw new Error(`buscar en ${carpeta}: ${b.error}`);
+    const c = (b.correos as Rec[]) || [];
+    out.push(...c);
+    if (!c.length || out.length >= Number(b.encontrados)) break;
+  }
+  return out;
+}
+
+// reglas: ya ordenadas (dirección puntual, después dominio, al final la lista blanca → INBOX)
+export async function ordenarAlLeer(puente: Puente, db: Db, reglas: Rec[], simular = false): Promise<Rec> {
+  const reglasRelay = reglas.filter((r) => !NO_DESTINO.has(String(r.carpeta)));
+  const emailsDe = new Map<string, string[]>();
+  const porPatron: Record<string, Rec> = {};
+  const detalle: Record<string, unknown> = {};
+  let movidos = 0, esperan = 0;
+  for (const origen of ["INBOX", "INBOX.spam"]) {
+    const correos = await todosLosCorreos(puente, origen);
+    await nombresOdoo(db, correos.filter((m) => RELAY_ODOO.test(String(m.de_email || ""))), emailsDe);
+    const a: Record<string, Rec[]> = {};
+    for (const m of correos) {
+      const email = String(m.de_email || "").toLowerCase().trim();
+      let destino: string | null = null, patron = "", directo = false;
+      if (RELAY_ODOO.test(email)) {
+        destino = destinoRelay(m, emailsDe, reglasRelay);
+        patron = `(Odoo) ${String(m.de_nombre || "").trim()}`;
+      } else {
+        const r = reglas.find((x) => coincide(email, String(x.patron)));
+        if (r) { destino = String(r.carpeta); patron = String(r.patron); directo = !!r.directo; }
+        else if (ES_CV.test(String(m.asunto || "").replace(/\*+SPAM\*+/g, ""))) { destino = CARPETA_CV; patron = "(CV por el asunto)"; }
+      }
+      if (!destino) continue;
+      // nuevo y sin leer → espera en la Bandeja (salvo AL_TOQUE o una regla marcada «directo»:
+      // notificaciones automáticas como el panel de ADT o «Pago aprobado» de MP)
+      const final = !m.leido && !AL_TOQUE.has(destino) && !directo ? "INBOX" : destino;
+      if (final === origen) { if (origen === "INBOX" && destino !== "INBOX") esperan++; continue; }
+      (a[final] ||= []).push({ uid: Number(m.uid), patron, carpeta: destino, linea: `${email}: ${String(m.asunto || "").slice(0, 60)}` });
+    }
+    for (const [destino, lista] of Object.entries(a)) {
+      const clave = `${origen.replace("INBOX.", "")} → ${destino.replace("INBOX.", "")}`;
+      if (simular) { detalle[clave] = lista.map((x) => x.linea); continue; }
+      const o = await puente({ accion: "mover", carpeta: origen, uids: lista.map((x) => x.uid), destino });
+      if (!o.ok) return { ok: false, error: `mover a ${destino}: ${o.error}`, movidos, reglas: Object.values(porPatron) };
+      detalle[clave] = lista.length;
+      movidos += lista.length;
+      for (const x of lista) {
+        const k = `${x.patron}|${destino}`;
+        porPatron[k] ||= { patron: x.patron, carpeta: destino, movidos: 0 };
+        (porPatron[k].movidos as number)++;
+      }
+    }
+  }
+  return { ok: true, simulado: simular, movidos, esperan_en_bandeja: esperan, detalle, reglas: Object.values(porPatron) };
 }
 
 // ---------------- Impuestos: Velázquez o RST Cosmetics
