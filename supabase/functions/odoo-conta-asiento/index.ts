@@ -1636,6 +1636,41 @@ async function retiros_titular(body: Rec): Promise<Rec> {
   return { ok: true, dry_run: dry, log };
 }
 
+// Lote "gastos_ajenos" (15-dic-2026): cargos que vienen facturados a nombre de Rosaint pero que no son gasto del
+// negocio ni los paga el negocio (pedido de Diego: «algo general, que no se tome como gasto de Rosaint»; sin nombrar a nadie).
+// NO se toca la factura (ni su IVA ni sus percepciones, que ya están en el libro presentado): un asiento aparte pasa el
+// neto del renglón de la factura a 3.4.1.01.100 (patrimonio, fuera del resultado). Idempotente por ref.
+const GASTOS_AJENOS: Record<string, { fecha: string; move: number; de: string; glosa: string }> = {
+  "RECLASIF-INT-MC-2026-11": { fecha: "2026-11-29", move: 49249, de: "5.5.1.01.010", glosa: "Intereses Mercado Crédito · crédito 16/11/2026 · no es gasto del negocio" },
+};
+async function gastos_ajenos(body: Rec): Promise<Rec> {
+  const dry = !!body.dry_run; const log: Rec[] = [];
+  const CTA = { code: "3.4.1.01.100", name: "Cuenta particular - Gastos ajenos al negocio" };
+  let a = await cuenta(CTA.code);
+  if (!a) { log.push({ crear_cuenta: CTA.code, nombre: CTA.name, tipo: "equity" });
+    if (!dry) a = await ex("account.account", "create", [{ code: CTA.code, name: CTA.name, account_type: "equity", reconcile: false, company_ids: [[6, 0, [C]]] }]) as number; }
+  const diario = await ex("account.journal", "search_read", [[["company_id", "=", C], ["type", "=", "general"], ["code", "in", ["MISC", "VARIO", "Vario"]]]], { fields: ["id"] }) as Rec[];
+  for (const [ref, r] of Object.entries(GASTOS_AJENOS)) {
+    const ya = await ex("account.move", "search_read", [[["ref", "=", ref], ["company_id", "=", C], ["state", "!=", "cancel"]]], { fields: ["name", "state", "amount_total"] }) as Rec[];
+    if (ya.length) { log.push({ ref, ya_existe: ya[0] }); continue; }
+    const m = (await ex("account.move", "read", [[r.move], ["name", "state", "company_id", "partner_id"]]) as Rec[])[0];
+    if (!m || m.state !== "posted" || m2o(m.company_id) !== C) { log.push({ ref, error: "la factura no está publicada o no es de la empresa" }); continue; }
+    const de = await cuenta(r.de);
+    const ls = await ex("account.move.line", "search_read", [[["move_id", "=", r.move], ["account_id", "=", de], ["display_type", "=", "product"]]], { fields: ["balance"] }) as Rec[];
+    const imp = r2(ls.reduce((x, l) => x + (l.balance as number), 0));
+    if (!(imp > 0)) { log.push({ ref, error: "la factura no tiene renglón en " + r.de }); continue; }
+    const fila: Rec = { ref, factura: m.name, fecha: r.fecha, de: r.de, a: CTA.code, importe: imp };
+    if (dry) { log.push(fila); continue; }
+    const p = m2o(m.partner_id);
+    const mid = await ex("account.move", "create", [{ move_type: "entry", journal_id: diario[0].id, date: r.fecha, ref, company_id: C,
+      line_ids: [[0, 0, { account_id: a, partner_id: p, name: r.glosa, debit: imp, credit: 0 }], [0, 0, { account_id: de, partner_id: p, name: r.glosa, debit: 0, credit: imp }]] }]) as number;
+    await ex("account.move", "action_post", [[mid]]);
+    fila.asiento = (await ex("account.move", "read", [[mid], ["name", "date", "state", "amount_total"]]) as Rec[])[0];
+    log.push(fila);
+  }
+  return { ok: true, dry_run: dry, log };
+}
+
 // Lote "personales_gpt" (4-dic-2026): separa lo PERSONAL del titular en Odoo, sin tocar montos, fechas, cuentas ni pagos.
 // Pedido de Diego: «lo del negocio no lleva distinción (Odoo es para eso), lo personal sí», textos cortos «qué es · período».
 //   · Diario de compras «Gastos personales» (GPT), sin documentos AFIP (fuera del libro IVA).
@@ -1983,6 +2018,7 @@ Deno.serve(async (req: Request) => {
     if (body.lote === "lote_fechas") return new Response(JSON.stringify(await lote_fechas(body)), { headers: h });
     if (body.lote === "textos") return new Response(JSON.stringify(await textos(body)), { headers: h });
     if (body.lote === "agenda_sync") return new Response(JSON.stringify(await agenda_sync(body)), { headers: h });
+    if (body.lote === "gastos_ajenos") return new Response(JSON.stringify(await gastos_ajenos(body)), { headers: h });
     if (body.lote === "retiros_titular") return new Response(JSON.stringify(await retiros_titular(body)), { headers: h });
     if (body.lote === "pago_fecha") return new Response(JSON.stringify(await pago_fecha(body)), { headers: h });
     if (body.lote === "conciliar_sueldos") return new Response(JSON.stringify(await conciliar_sueldos(body)), { headers: h });
