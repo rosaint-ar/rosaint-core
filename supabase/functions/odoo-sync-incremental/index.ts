@@ -16,8 +16,8 @@ function escapeXml(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replac
 function unescapeXml(s){return s.replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,"&");}
 function xmlValue(v){if(typeof v==="number")return Number.isInteger(v)?`<value><int>${v}</int></value>`:`<value><double>${v}</double></value>`;if(typeof v==="boolean")return `<value><boolean>${v?1:0}</boolean></value>`;if(typeof v==="string")return `<value><string>${escapeXml(v)}</string></value>`;if(Array.isArray(v))return `<value><array><data>${v.map(xmlValue).join("")}</data></array></value>`;if(v&&typeof v==="object"){const m=Object.entries(v).map(([k,val])=>`<member><name>${escapeXml(k)}</name>${xmlValue(val)}</member>`).join("");return `<value><struct>${m}</struct></value>`;}return `<value><boolean>0</boolean></value>`;}
 function buildRequest(method,params){return `<?xml version="1.0"?><methodCall><methodName>${method}</methodName><params>${params.map(p=>`<param>${xmlValue(p)}</param>`).join("")}</params></methodCall>`;}
-class Cur{constructor(s){this.s=s;this.i=0;}nextTag(){const lt=this.s.indexOf("<",this.i);if(lt===-1)return null;const gt=this.s.indexOf(">",lt);if(gt===-1)return null;let raw=this.s.slice(lt+1,gt).trim();this.i=gt+1;if(raw.startsWith("?"))return this.nextTag();const closing=raw.startsWith("/");if(closing)raw=raw.slice(1).trim();const selfClose=raw.endsWith("/");if(selfClose)raw=raw.slice(0,-1).trim();return{tag:raw.split(/\s/)[0].toLowerCase(),closing,selfClose};}readTextUntilClose(tag){const close=`</${tag}>`;const idx=this.s.toLowerCase().indexOf(close,this.i);const end=idx===-1?this.s.length:idx;const t=this.s.slice(this.i,end);this.i=(idx===-1?this.s.length:idx+close.length);return t;}}
-function peekTag(c){const s=c.i;const t=c.nextTag();c.i=s;return t;}function seekOpen(c,tag){for(;;){const t=c.nextTag();if(!t)return;if(!t.closing&&t.tag===tag)return;}}function consumeClose(c,tag){const cl=`</${tag}>`;const idx=c.s.toLowerCase().indexOf(cl,c.i);if(idx!==-1)c.i=idx+cl.length;}
+class Cur{constructor(s){this.s=s;this.i=0;}nextTag(){const lt=this.s.indexOf("<",this.i);if(lt===-1)return null;const gt=this.s.indexOf(">",lt);if(gt===-1)return null;let raw=this.s.slice(lt+1,gt).trim();this.i=gt+1;if(raw.startsWith("?"))return this.nextTag();const closing=raw.startsWith("/");if(closing)raw=raw.slice(1).trim();const selfClose=raw.endsWith("/");if(selfClose)raw=raw.slice(0,-1).trim();return{tag:raw.split(/\s/)[0].toLowerCase(),closing,selfClose};}readTextUntilClose(tag){const close=`</${tag}>`;const idx=this.s.indexOf(close,this.i);const end=idx===-1?this.s.length:idx;const t=this.s.slice(this.i,end);this.i=(idx===-1?this.s.length:idx+close.length);return t;}}
+function peekTag(c){const s=c.i;const t=c.nextTag();c.i=s;return t;}function seekOpen(c,tag){for(;;){const t=c.nextTag();if(!t)return;if(!t.closing&&t.tag===tag)return;}}function consumeClose(c,tag){const cl=`</${tag}>`;const idx=c.s.indexOf(cl,c.i);if(idx!==-1)c.i=idx+cl.length;}
 function parseValueBody(c){const save=c.i;const t=c.nextTag();if(!t)return "";if(t.closing&&t.tag==="value")return "";switch(t.tag){case "int":case "i4":{const x=c.readTextUntilClose(t.tag);consumeClose(c,"value");return parseInt(x.trim()||"0",10);}case "double":{const x=c.readTextUntilClose("double");consumeClose(c,"value");return parseFloat(x.trim()||"0");}case "boolean":{const x=c.readTextUntilClose("boolean");consumeClose(c,"value");return x.trim()==="1";}case "string":{const x=c.readTextUntilClose("string");consumeClose(c,"value");return unescapeXml(x);}case "nil":{if(!t.selfClose)consumeClose(c,"nil");consumeClose(c,"value");return null;}case "array":{const arr=[];seekOpen(c,"data");for(;;){const p=peekTag(c);if(!p)break;if(p.closing&&p.tag==="data"){c.nextTag();break;}if(p.tag==="value"&&!p.closing){c.nextTag();arr.push(parseValueBody(c));}else c.nextTag();}consumeClose(c,"array");consumeClose(c,"value");return arr;}case "struct":{const obj={};for(;;){const p=peekTag(c);if(!p)break;if(p.closing&&p.tag==="struct"){c.nextTag();break;}if(p.tag==="member"&&!p.closing){c.nextTag();seekOpen(c,"name");const n=c.readTextUntilClose("name").trim();seekOpen(c,"value");obj[n]=parseValueBody(c);consumeClose(c,"member");}else c.nextTag();}consumeClose(c,"value");return obj;}default:{c.i=save;const x=c.readTextUntilClose("value");return unescapeXml(x.trim());}}}
 function parseResponse(xml){if(/<fault>/i.test(xml)){const c=new Cur(xml);seekOpen(c,"value");throw new Error("Odoo fault: "+JSON.stringify(parseValueBody(c)));}const c=new Cur(xml);seekOpen(c,"value");return parseValueBody(c);}
 async function rpc(endpoint,method,params){const r=await fetch(`${ODOO_URL}${endpoint}`,{method:"POST",headers:{"Content-Type":"text/xml"},body:buildRequest(method,params)});return parseResponse(await r.text());}
@@ -158,21 +158,25 @@ _servirConGuardia(async(req)=>{
     if(!desde){ const {data}=await db.from("odoo_crm_run").select("mensaje").eq("run_tag","sync_incremental").eq("fase","marca").single(); desde=data?.mensaje||"2026-06-01 00:00:00"; }
     const ahora=new Date().toISOString().replace('T',' ').slice(0,19);
     const uid=await authO();
+    // El parser de XML-RPC pasaba TODA la respuesta a minúscula en cada etiqueta (O(n²)): con 100+ pedidos
+    // excedía el CPU (2 s). Las etiquetas de XML-RPC ya vienen en minúscula: se busca directo.
     // TOPE de clientes por corrida. Del 4-nov al 17-dic-2026 el sync quedó trabado: una corrida falló, la siguiente
     // tuvo que hacer todo lo acumulado, se quedó sin recursos (WORKER_RESOURCE_LIMIT) y nunca avanzó la marca; el
     // módulo Clientes mostró compras de hacía 6 semanas. Ahora, si hay más de TOPE clientes, procesa los primeros
     // (por write_date, id) y guarda la marca "fecha#id" exacta de donde cortó: la próxima corrida sigue desde ahí.
-    const TOPE=15;
+    // También se lee un máximo de pedidos por corrida: el upgrade de Odoo (9-dic) reescribió el write_date de casi
+    // todos, y leer ese bloque entero (XML-RPC) agota el CPU de la función aunque después se procesen pocos clientes.
+    const TOPE=15, LIM_PEDIDOS=120;
     const parcial=String(desde).includes("#");
     let dom;
     if(parcial){ const [w,id]=String(desde).split("#"); dom=["|",["write_date",">",w],"&",["write_date","=",w],["id",">",Number(id)]]; }
     else { const margen=new Date(new Date(desde+'Z').getTime()-2*3600*1000).toISOString().replace('T',' ').slice(0,19); dom=[["write_date",">=",margen]]; }
     // PEDIDOS confirmados creados/modificados desde la marca
-    const todos=await execKw(uid,"sale.order","search_read",[[["state","in",[...ESTADOS,"draft","sent","cancel"]],...dom]],{fields:["name","partner_id","source_id","state","date_order","amount_untaxed","company_id","write_date"],order:"write_date asc, id asc",context:CTX_BOTH});
+    const todos=await execKw(uid,"sale.order","search_read",[[["state","in",[...ESTADOS,"draft","sent","cancel"]],...dom]],{fields:["name","partner_id","source_id","state","date_order","amount_untaxed","company_id","write_date"],order:"write_date asc, id asc",limit:LIM_PEDIDOS,context:CTX_BOTH});
     let ords=todos||[], marcaNueva=ahora;
     { const vistos=new Set(); let corte=ords.length;
       for(let i=0;i<ords.length;i++){ const p=pidf(ords[i].partner_id); if(p&&!vistos.has(p)){ if(vistos.size>=TOPE){ corte=i; break; } vistos.add(p); } }
-      if(corte<ords.length){ ords=ords.slice(0,corte); const u=ords[ords.length-1]; marcaNueva=`${u.write_date}#${u.id}`; } }
+      if(corte<ords.length||ords.length>=LIM_PEDIDOS){ ords=ords.slice(0,corte); const u=ords[ords.length-1]; marcaNueva=`${u.write_date}#${u.id}`; } }
     // cliente_pedidos: cada pedido confirmado, para el ritmo de compra por persona (vista cliente_ritmo).
     // Uno cancelado o que volvió a borrador se saca.
     {
