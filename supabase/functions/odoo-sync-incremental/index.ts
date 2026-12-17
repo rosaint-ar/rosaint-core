@@ -158,9 +158,21 @@ _servirConGuardia(async(req)=>{
     if(!desde){ const {data}=await db.from("odoo_crm_run").select("mensaje").eq("run_tag","sync_incremental").eq("fase","marca").single(); desde=data?.mensaje||"2026-06-01 00:00:00"; }
     const ahora=new Date().toISOString().replace('T',' ').slice(0,19);
     const uid=await authO();
-    const margen=new Date(new Date(desde+'Z').getTime()-2*3600*1000).toISOString().replace('T',' ').slice(0,19);
+    // TOPE de clientes por corrida. Del 4-nov al 17-dic-2026 el sync quedó trabado: una corrida falló, la siguiente
+    // tuvo que hacer todo lo acumulado, se quedó sin recursos (WORKER_RESOURCE_LIMIT) y nunca avanzó la marca; el
+    // módulo Clientes mostró compras de hacía 6 semanas. Ahora, si hay más de TOPE clientes, procesa los primeros
+    // (por write_date, id) y guarda la marca "fecha#id" exacta de donde cortó: la próxima corrida sigue desde ahí.
+    const TOPE=15;
+    const parcial=String(desde).includes("#");
+    let dom;
+    if(parcial){ const [w,id]=String(desde).split("#"); dom=["|",["write_date",">",w],"&",["write_date","=",w],["id",">",Number(id)]]; }
+    else { const margen=new Date(new Date(desde+'Z').getTime()-2*3600*1000).toISOString().replace('T',' ').slice(0,19); dom=[["write_date",">=",margen]]; }
     // PEDIDOS confirmados creados/modificados desde la marca
-    const ords=await execKw(uid,"sale.order","search_read",[[["state","in",[...ESTADOS,"draft","sent","cancel"]],["write_date",">=",margen]]],{fields:["name","partner_id","source_id","state","date_order","amount_untaxed","company_id"],context:CTX_BOTH});
+    const todos=await execKw(uid,"sale.order","search_read",[[["state","in",[...ESTADOS,"draft","sent","cancel"]],...dom]],{fields:["name","partner_id","source_id","state","date_order","amount_untaxed","company_id","write_date"],order:"write_date asc, id asc",context:CTX_BOTH});
+    let ords=todos||[], marcaNueva=ahora;
+    { const vistos=new Set(); let corte=ords.length;
+      for(let i=0;i<ords.length;i++){ const p=pidf(ords[i].partner_id); if(p&&!vistos.has(p)){ if(vistos.size>=TOPE){ corte=i; break; } vistos.add(p); } }
+      if(corte<ords.length){ ords=ords.slice(0,corte); const u=ords[ords.length-1]; marcaNueva=`${u.write_date}#${u.id}`; } }
     // cliente_pedidos: cada pedido confirmado, para el ritmo de compra por persona (vista cliente_ritmo).
     // Uno cancelado o que volvió a borrador se saca.
     {
@@ -196,7 +208,7 @@ _servirConGuardia(async(req)=>{
     }
     await db.rpc('recalcular_segmentos');
     await db.rpc('detectar_conversiones',{ventana:21});
-    await db.from("odoo_crm_run").update({mensaje:ahora,updated_at:new Date().toISOString()}).eq("run_tag","sync_incremental").eq("fase","marca");
-    return new Response(JSON.stringify({ok:true,pedidos_movidos:(ords||[]).length,clientes_recalculados:recalculados,desde,hasta:ahora}),{headers:cors});
+    await db.from("odoo_crm_run").update({mensaje:marcaNueva,updated_at:new Date().toISOString()}).eq("run_tag","sync_incremental").eq("fase","marca");
+    return new Response(JSON.stringify({ok:true,pedidos_movidos:(ords||[]).length,pendientes:(todos||[]).length-ords.length,clientes_recalculados:recalculados,desde,hasta:marcaNueva}),{headers:cors});
   }catch(e){return new Response(JSON.stringify({ok:false,error:String((e&&e.message)||e)}),{headers:cors});}
 });

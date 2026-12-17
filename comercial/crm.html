@@ -714,15 +714,20 @@ async function load(primera) {
   }
 }
 
-function pintarActualizado() {
+// La hora es la de la última corrida EXITOSA del sync de pedidos (rpc clientes_sync_estado), no el
+// sincronizado_at de algún cliente: con eso dijo «al día» del 4-nov al 17-dic-2026 con el sync trabado.
+async function pintarActualizado() {
   const el = document.getElementById('actualizado');
-  const ult = DATA.reduce((a, d) => (d.sincronizado_at && d.sincronizado_at > a ? d.sincronizado_at : a), '');
+  let ult = null, alDia = false;
+  try { const r = await api('rpc/clientes_sync_estado', { method: 'POST', body: '{}' }); const x = r.ok ? (await r.json())[0] : null; if (x) { ult = x.ultima_corrida; alDia = x.poniendose_al_dia; } } catch (_) {}
   if (!ult) { el.querySelector('span').textContent = DATA.length + ' clientes'; return; }
   const min = Math.round((Date.now() - new Date(ult).getTime()) / 60000);
   const h = new Date().getHours(), dia = new Date().getDay();
   const horario = dia >= 1 && dia <= 6 && h >= 8 && h < 21;
-  el.classList.toggle('viejo', horario && min > 45);
-  el.querySelector('span').textContent = 'Odoo al día · ' + (min < 2 ? 'recién' : min < 60 ? 'hace ' + min + ' min' : min < 1440 ? 'hace ' + Math.round(min / 60) + ' h' : 'el ' + fmtFecha(ult));
+  const viejo = horario && min > 45;
+  el.classList.toggle('viejo', viejo);
+  const cuando = min < 2 ? 'recién' : min < 60 ? 'hace ' + min + ' min' : min < 1440 ? 'hace ' + Math.round(min / 60) + ' h' : 'el ' + fmtFecha(ult);
+  el.querySelector('span').textContent = viejo ? 'Odoo SIN ACTUALIZAR desde ' + (min < 1440 ? cuando : fmtFecha(ult)) : alDia ? 'Odoo poniéndose al día · ' + cuando : 'Odoo al día · ' + cuando;
 }
 
 // ─── Estado de cada cliente ───
