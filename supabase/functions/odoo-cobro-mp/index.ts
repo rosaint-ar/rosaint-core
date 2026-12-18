@@ -57,6 +57,53 @@ Deno.serve(async (req: Request) => {
     const b = await req.json() as { factura: string; fecha: string; importe: number; mp_id?: string; dry_run?: boolean; aplicar_pago?: string; a_cuenta?: string };
     const ensayo = b.dry_run !== false;
     log.push({ ensayo, pedido: b });
+    // Modo PAGO A PROVEEDOR (18-dic-2026): transferencia de Mercado Pago que paga UNA factura de compra.
+    // Body { pago_proveedor: "FA-A 00006-00029766", proveedor: 722, fecha, importe, memo?, mp_id?, dif_cuenta?, dif_texto? }.
+    // Asistente account.payment.register en PESOS, diario 42, método 22 (Manual), como los demás pagos a proveedores.
+    // Factura en USD (Quetzal): Odoo cancela los USD a la cotización de la fecha (tiene que estar cargada); si los pesos
+    // pagados difieren del saldo convertido (redondeo del proveedor), la diferencia va a dif_cuenta (código) con dif_texto
+    // y la factura queda cerrada. Guardas: factura de compra validada del proveedor indicado; importe <= saldo (pesos) o
+    // diferencia <= $50 (USD); no existe ya un pago igual (diario 42 + fecha + importe + proveedor). Ensayo por defecto:
+    // arma el asistente y devuelve la diferencia que calcula Odoo, sin crear el pago.
+    if ((b as any).pago_proveedor) {
+      const x = b as any;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(x.fecha) || !(x.importe > 0) || !(x.proveedor > 0)) throw new Error("fecha AAAA-MM-DD, importe > 0 y proveedor (id)");
+      const fs1 = await call("account.move", "search_read", [[["name", "=", x.pago_proveedor], ["partner_id", "child_of", x.proveedor], ["move_type", "=", "in_invoice"], ["state", "=", "posted"], ["company_id", "=", 2]]],
+        { fields: [...F, "currency_id", "amount_residual_signed"] });
+      if (fs1.length !== 1) throw new Error(`no encuentro una sola factura de compra validada «${x.pago_proveedor}» de ese proveedor`);
+      const fa = fs1[0];
+      const usd = fa.currency_id[0] !== 18;
+      log.push({ factura: fa });
+      if (fa.amount_residual <= 0) throw new Error("la factura ya está pagada");
+      if (!usd && x.importe > fa.amount_residual + 0.005) throw new Error(`el importe ${x.importe} supera el saldo ${fa.amount_residual}`);
+      const dup = await call("account.payment", "search_read", [[["journal_id", "=", DIARIO_MP], ["date", "=", x.fecha], ["amount", "=", x.importe],
+        ["partner_id", "=", fa.commercial_partner_id[0]], ["payment_type", "=", "outbound"]]], { fields: ["name"] });
+      if (dup.length) throw new Error("ya hay un pago igual en el diario Mercado Pago: " + dup.map((d: any) => d.name).join(", "));
+      const ctx = { active_model: "account.move", active_ids: [fa.id] };
+      const val: Record<string, unknown> = { payment_date: x.fecha, journal_id: DIARIO_MP, payment_method_line_id: 22, currency_id: 18, amount: x.importe,
+        communication: x.memo || fa.name };
+      const w0 = await call("account.payment.register", "create", [val], { context: ctx });
+      const [wz] = await call("account.payment.register", "read", [[w0], ["amount", "currency_id", "payment_difference", "source_amount", "source_currency_id"]], { context: ctx });
+      log.push({ asistente: wz });
+      const dif = Math.round((wz.payment_difference || 0) * 100) / 100;
+      if (usd && Math.abs(dif) > 50) throw new Error(`la diferencia contra el saldo convertido es ${dif}: revisar la cotización de la fecha`);
+      if (dif !== 0 && usd) {
+        if (!x.dif_cuenta) throw new Error(`hay diferencia de ${dif}: indicar dif_cuenta y dif_texto`);
+        const ac = await call("account.account", "search_read", [[["code", "=", x.dif_cuenta]]], { fields: ["id", "name"] });
+        if (ac.length !== 1) throw new Error("no encuentro la cuenta " + x.dif_cuenta);
+        Object.assign(val, { payment_difference_handling: "reconcile", writeoff_account_id: ac[0].id, writeoff_label: x.dif_texto || "Diferencia de redondeo" });
+        log.push({ diferencia: dif, a_cuenta: ac[0].name });
+      }
+      if (ensayo) return new Response(JSON.stringify({ ok: true, log }), { headers: H });
+      const w = await call("account.payment.register", "create", [val], { context: ctx });
+      await call("account.payment.register", "action_create_payments", [[w]], { context: ctx });
+      const [fa2] = await call("account.move", "read", [[fa.id]], { fields: F });
+      const pagos = await call("account.payment", "search_read", [[["journal_id", "=", DIARIO_MP], ["date", "=", x.fecha], ["amount", "=", x.importe],
+        ["partner_id", "=", fa.commercial_partner_id[0]], ["payment_type", "=", "outbound"]]], { fields: ["id", "name", "date", "amount", "state", "memo", "reconciled_bill_ids"] });
+      if (x.mp_id && pagos[0]) await call("account.payment", "message_post", [[pagos[0].id]], { body: `Transferencia verificada en Mercado Pago (${x.mp_id}).`, message_type: "comment", subtype_xmlid: "mail.mt_note" });
+      log.push({ factura_final: fa2, pago: pagos });
+      return new Response(JSON.stringify({ ok: true, log }), { headers: H });
+    }
     // Modo A CUENTA (18-dic-2026): cobro de un pedido todavía sin facturar (clientes que se facturan a fin de mes, p. ej.
     // José Abatedaga). Body { a_cuenta: "S01772", fecha, importe, mp_id? }. Crea el cobro en el diario 42 para el cliente
     // del pedido, sin factura; al facturar se aplica con aplicar_pago. Guardas: pedido confirmado; importe <= total del
